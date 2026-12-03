@@ -355,6 +355,237 @@ def render_chart_png(chart_type, data=None, is_company_mode=False, title="", sub
             ax.text(0.5, 0.5, "暂无新闻数据", ha="center", va="center", fontsize=11, color=C_SLATE)
             ax.axis("off")
 
+    # ============================================================
+    # 研报增强图库（2026 新增：K线 / 营收利润双轴 / 树图 / 热力 / 漏斗 / 桑基）
+    # ============================================================
+    elif chart_type == "kline":
+        """K 线图（个股行情走势）：OHLC 蜡烛 + 成交量。"""
+        fig = _make((8.4, 4.4))
+        gs = fig.add_gridspec(2, 1, height_ratios=[3, 1], hspace=0.08)
+        ax = fig.add_subplot(gs[0])
+        axv = fig.add_subplot(gs[1], sharex=ax)
+        quotes = data.get("quotes", []) or []
+        if not quotes:
+            ax.text(0.5, 0.5, "暂无行情数据（可在 456 导入或行情接口获取）",
+                    ha="center", va="center", fontsize=11, color=C_SLATE)
+            ax.axis("off")
+            axv.axis("off")
+        else:
+            quotes = sorted(quotes, key=lambda x: str(x.get("date", "")))[-60:]
+            xs = list(range(len(quotes)))
+            labels = [str(q.get("date", ""))[5:] for q in quotes]
+            for i, q in enumerate(quotes):
+                o = float(q.get("open") or 0)
+                c = float(q.get("close") or 0)
+                h = float(q.get("high") or c)
+                lo = float(q.get("low") or c)
+                up = c >= o
+                color = C_RED if up else C_GREEN  # A股习惯：红涨绿跌
+                ax.plot([i, i], [lo, h], color=color, linewidth=0.9, zorder=2)
+                ax.add_patch(plt.Rectangle((i - 0.32, min(o, c)), 0.64, max(abs(c - o), 0.001),
+                                           facecolor=color if up else color, edgecolor=color,
+                                           alpha=0.85, zorder=3))
+                axv.bar(i, float(q.get("volume") or 0) / 1e6, color=color, alpha=0.65, width=0.7)
+            step = max(1, len(xs) // 10)
+            ax.set_xticks(xs[::step])
+            ax.set_xticklabels(labels[::step], fontsize=8)
+            axv.set_xticks(xs[::step])
+            axv.set_xticklabels(labels[::step], fontsize=8)
+            ax.set_ylabel("价格 (元)", fontsize=9)
+            axv.set_ylabel("成交量 (百万股)", fontsize=8.5)
+            axv.set_xlabel("交易日期", fontsize=9)
+            _style_ax(ax, title or "个股行情 K 线图（红涨绿跌）")
+            for spine in axv.spines.values():
+                spine.set_visible(False)
+            axv.grid(axis="y", linestyle="--", alpha=0.3, color="#cbd5e1")
+
+    elif chart_type == "rev_profit":
+        """营业收入与净利润双轴柱线图（成长性分析）。"""
+        fig = _make((7.8, 4.2))
+        ax = fig.add_subplot(111)
+        years = data.get("years", ["2021", "2022", "2023", "2024", "2025"])
+        rev = data.get("revenue", [100, 120, 135, 150, 168])
+        profit = data.get("profit", [10, 13, 15, 18, 21])
+        margin = data.get("margin", None)
+        x = list(range(len(years)))
+        ax.bar([i - 0.2 for i in x], rev, width=0.38, color=C_NAVY, alpha=0.9, label="营业收入(亿元)")
+        ax.bar([i + 0.2 for i in x], profit, width=0.38, color=C_TEAL, alpha=0.9, label="净利润(亿元)")
+        for i, v in enumerate(rev):
+            ax.text(i - 0.2, v * 1.01, f"{v:.0f}", ha="center", fontsize=7.5, color=C_NAVY)
+        for i, v in enumerate(profit):
+            ax.text(i + 0.2, v * 1.01, f"{v:.0f}", ha="center", fontsize=7.5, color=C_TEAL)
+        ax.set_xticks(x)
+        ax.set_xticklabels(years, fontsize=9)
+        ax.set_ylabel("金额 (亿元)", fontsize=9)
+        if margin:
+            ax2 = ax.twinx()
+            ax2.plot(x, margin, color=C_AMBER, marker="o", linewidth=2.2, label="净利率(%)")
+            ax2.set_ylabel("净利率 (%)", color=C_AMBER, fontsize=9)
+            ax2.tick_params(colors=C_AMBER, labelsize=8.5)
+            ax2.spines["right"].set_visible(False)
+            ax2.spines["top"].set_visible(False)
+            ax2.legend(fontsize=8, loc="upper right", frameon=False)
+        _style_ax(ax, title or "营业收入与净利润趋势（成长性）")
+        ax.legend(fontsize=8.5, loc="upper left", frameon=False)
+
+    elif chart_type == "treemap":
+        """矩形树图（营收结构/业务构成）。"""
+        fig = _make((7.6, 4.4))
+        ax = fig.add_subplot(111)
+        items = data.get("items", []) or []
+        if not items:
+            ax.text(0.5, 0.5, "暂无构成数据", ha="center", va="center", fontsize=11, color=C_SLATE)
+            ax.axis("off")
+        else:
+            items = sorted(items, key=lambda x: -float(x.get("value", 0)))[:14]
+            total = sum(float(i.get("value", 0)) for i in items) or 1
+            # squarify 算法（内置实现，避免额外依赖）
+            colors = [C_NAVY, C_BLUE, C_TEAL, C_GREEN, C_AMBER, C_PURPLE, "#64748b",
+                      "#0ea5e9", "#14b8a6", "#f59e0b", "#8b5cf6", "#64748b", "#94a3b8", "#cbd5e1"]
+
+            def _layout(vals, x, y, w, h, out):
+                if not vals:
+                    return
+                if len(vals) == 1:
+                    out.append((x, y, w, h, vals[0][0]))
+                    return
+                # 简化：按比例切一半
+                s = sum(v for _, v in vals)
+                acc = 0
+                cut = len(vals)
+                for idx, (_, v) in enumerate(vals):
+                    acc += v
+                    if acc >= s / 2:
+                        cut = idx + 1
+                        break
+                left, right = vals[:cut], vals[cut:]
+                if not right:
+                    out.append((x, y, w, h, left[0][0]))
+                    return
+                lsum = sum(v for _, v in left)
+                if w >= h:
+                    lw = w * lsum / s
+                    _layout(left, x, y, lw, h, out)
+                    _layout(right, x + lw, y, w - lw, h, out)
+                else:
+                    lh = h * lsum / s
+                    _layout(left, x, y, w, lh, out)
+                    _layout(right, x, y + lh, w, h - lh, out)
+
+            flat = [(i.get("name", ""), float(i.get("value", 0))) for i in items]
+            rects = []
+            _layout(flat, 0, 0, 1, 1, rects)
+            for idx, (rx, ry, rw, rh, name) in enumerate(rects):
+                color = colors[idx % len(colors)]
+                ax.add_patch(plt.Rectangle((rx, ry), rw, rh, facecolor=color,
+                                           edgecolor="white", linewidth=2, alpha=0.9))
+                val = dict(flat)[name] if name in dict(flat) else 0
+                pct = val / total * 100
+                if rw * rh > 0.02:
+                    ax.text(rx + rw / 2, ry + rh / 2, f"{str(name)[:8]}\n{pct:.1f}%",
+                            ha="center", va="center", fontsize=8.5 if rw * rh > 0.05 else 7,
+                            color="white", fontweight="bold")
+            ax.set_xlim(0, 1)
+            ax.set_ylim(0, 1)
+            ax.axis("off")
+            ax.set_title(title or "营收/业务构成矩形树图", fontsize=12, color=C_NAVY, fontweight="bold", pad=10)
+
+    elif chart_type == "heatmap":
+        """指标热力图（多公司 × 多指标，颜色深浅表示强弱）。"""
+        fig = _make((7.8, 4.4))
+        ax = fig.add_subplot(111)
+        rows = data.get("rows", []) or []
+        cols = data.get("cols", []) or []
+        matrix = data.get("matrix", []) or []
+        if not rows or not cols or not matrix:
+            ax.text(0.5, 0.5, "暂无热力图数据", ha="center", va="center", fontsize=11, color=C_SLATE)
+            ax.axis("off")
+        else:
+            import numpy as np
+            arr = np.array(matrix, dtype=float)
+            im = ax.imshow(arr, cmap="RdYlGn", aspect="auto", vmin=float(np.nanmin(arr)),
+                           vmax=float(np.nanmax(arr)))
+            ax.set_xticks(range(len(cols)))
+            ax.set_xticklabels(cols, fontsize=9)
+            ax.set_yticks(range(len(rows)))
+            ax.set_yticklabels(rows, fontsize=9)
+            for i in range(len(rows)):
+                for j in range(len(cols)):
+                    v = arr[i][j]
+                    ax.text(j, i, f"{v:.1f}", ha="center", va="center", fontsize=8,
+                            color="white" if abs(v - np.nanmean(arr)) > np.nanstd(arr) * 0.8 else "#1e293b")
+            fig.colorbar(im, ax=ax, fraction=0.025, pad=0.02)
+            ax.set_title(title or "多维度指标热力图", fontsize=12, color=C_NAVY, fontweight="bold", pad=10)
+
+    elif chart_type == "funnel":
+        """漏斗图（渗透/转化/筛选漏斗）。"""
+        fig = _make((6.8, 4.2))
+        ax = fig.add_subplot(111)
+        stages = data.get("stages", []) or []
+        if not stages:
+            ax.text(0.5, 0.5, "暂无漏斗数据", ha="center", va="center", fontsize=11, color=C_SLATE)
+            ax.axis("off")
+        else:
+            names = [s.get("name", "") for s in stages]
+            vals = [float(s.get("value", 0)) for s in stages]
+            mx = max(vals) or 1
+            colors = [C_NAVY, C_BLUE, C_TEAL, C_GREEN, C_AMBER, C_PURPLE]
+            for i, (nm, v) in enumerate(zip(names, vals)):
+                w = v / mx * 0.8
+                left = (1 - w) / 2
+                bottom = 1 - (i + 1) * (0.9 / max(len(stages), 1))
+                ax.add_patch(plt.Rectangle((left, bottom), w, 0.9 / max(len(stages), 1) * 0.9,
+                                           facecolor=colors[i % len(colors)], alpha=0.9,
+                                           edgecolor="white", linewidth=2))
+                ax.text(0.5, bottom + 0.45 * (0.9 / max(len(stages), 1)),
+                        f"{nm}  {v:,.0f}", ha="center", va="center", fontsize=9.5,
+                        color="white", fontweight="bold")
+            ax.set_xlim(0, 1)
+            ax.set_ylim(0, 1)
+            ax.axis("off")
+            ax.set_title(title or "漏斗分析图", fontsize=12, color=C_NAVY, fontweight="bold", pad=10)
+
+    elif chart_type == "sankey":
+        """桑基图（资金/收入/成本流向）。"""
+        fig = _make((8.0, 4.4))
+        ax = fig.add_subplot(111)
+        ax.axis("off")
+        flows = data.get("flows", []) or []
+        if not flows:
+            ax.text(0.5, 0.5, "暂无流向数据", ha="center", va="center", fontsize=11, color=C_SLATE)
+        else:
+            # 简单三层：来源 -> 中间 -> 去向
+            left = sorted({f.get("from", "") for f in flows})
+            right = sorted({f.get("to", "") for f in flows})
+            total = sum(float(f.get("value", 0)) for f in flows) or 1
+            colors = [C_NAVY, C_BLUE, C_TEAL, C_GREEN, C_AMBER, C_PURPLE, "#94a3b8"]
+            ly = {}
+            ry = {}
+            y = 1.0
+            for i, nm in enumerate(left):
+                h = 0.85 / max(len(left), 1)
+                ly[nm] = y - h
+                ax.add_patch(plt.Rectangle((0.02, ly[nm]), 0.06, h * 0.9,
+                                           facecolor=colors[i % len(colors)], alpha=0.9))
+                ax.text(0.0, ly[nm] + h * 0.45, str(nm)[:10], ha="right", va="center", fontsize=8)
+                y -= h
+            y = 1.0
+            for i, nm in enumerate(right):
+                h = 0.85 / max(len(right), 1)
+                ry[nm] = y - h
+                ax.add_patch(plt.Rectangle((0.92, ry[nm]), 0.06, h * 0.9,
+                                           facecolor=colors[(i + 3) % len(colors)], alpha=0.9))
+                ax.text(1.0, ry[nm] + h * 0.45, str(nm)[:10], ha="left", va="center", fontsize=8)
+                y -= h
+            for f in flows:
+                src, dst, v = f.get("from", ""), f.get("to", ""), float(f.get("value", 0))
+                if src not in ly or dst not in ry:
+                    continue
+                lw = max(v / total * 22, 0.6)
+                ax.annotate("", xy=(0.92, ry[dst] + 0.03), xytext=(0.08, ly[src] + 0.03),
+                            arrowprops=dict(arrowstyle="-|>", color="#94a3b8", lw=lw, alpha=0.55))
+            ax.set_title(title or "资金/收入流向桑基图", fontsize=12, color=C_NAVY, fontweight="bold", pad=10)
+
     if fig is None:
         fig = _make()
         ax = fig.add_subplot(111)
