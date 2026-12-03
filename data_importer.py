@@ -222,7 +222,8 @@ def import_statement_file(fn, conn, dry=False):
 
 
 def aggregate_company_metrics(conn):
-    """从 financial_statements 按最新报告期聚合公司核心指标 -> company_financial。"""
+    """从 financial_statements 按最新报告期聚合公司核心指标 -> company_financial。
+    行业名从明细来源（source 字段，形如 '456/半导体行业/资产负债表'）推断真实行业。"""
     cur = conn.cursor()
     cur.execute("SELECT DISTINCT stkcd, short_name FROM financial_statements")
     companies = cur.fetchall()
@@ -242,6 +243,19 @@ def aggregate_company_metrics(conn):
                 vals.setdefault(key, value)
         if not vals.get("revenue") and not vals.get("total_assets"):
             continue
+        # 从 source 推断真实行业名（'456/半导体行业/资产负债表' -> '半导体行业'）
+        industry = ""
+        try:
+            src = cur.execute(
+                "SELECT source FROM financial_statements WHERE stkcd=? LIMIT 1", (code,)).fetchone()
+            if src and src[0]:
+                parts = str(src[0]).split("/")
+                if len(parts) >= 2 and parts[1]:
+                    industry = parts[1].strip()
+        except Exception:
+            pass
+        if not industry:
+            industry = "未分类行业"
         roe = vals.get("roe")
         if roe is None and vals.get("net_profit") and vals.get("total_equity"):
             try:
@@ -267,7 +281,7 @@ def aggregate_company_metrics(conn):
                     cashflow, pain_point, gross_margin, total_assets, total_liability,
                     eps, data_as_of, data_source)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (name, "456导入", latest[:4], round(roe, 2) if roe is not None else 0,
+                (name, industry, latest[:4], round(roe, 2) if roe is not None else 0,
                  round(margin, 2) if margin is not None else 0, 0, 0,
                  vals.get("oper_cashflow") or 0, "",
                  round(gross, 2) if gross is not None else 0,
