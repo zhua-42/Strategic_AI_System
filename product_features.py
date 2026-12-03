@@ -75,12 +75,26 @@ _COLUMN_ALIASES = {
 }
 
 
-# ------------------------- 数据持久化 -------------------------
+# ------------------------- 数据持久化（存储加固） -------------------------
 def _ensure_data_dir():
-    os.makedirs(DATA_DIR, exist_ok=True)
+    """安全建数据目录（只读文件系统时静默失败）。"""
+    try:
+        from storage_utils import safe_makedirs
+        safe_makedirs(DATA_DIR)
+    except Exception:
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+        except Exception:
+            pass
 
 
 def load_json(path, default):
+    """安全读取 JSON：优先文件，失败回退内存兜底/默认值。"""
+    try:
+        from storage_utils import safe_read_json
+        return safe_read_json(path, default)
+    except Exception:
+        pass
     try:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
@@ -91,12 +105,22 @@ def load_json(path, default):
 
 
 def save_json(path, obj):
+    """
+    安全写 JSON：文件不可写时自动降级到内存存储，
+    保证收藏/使用统计在会话内可用，绝不因存储失败中断页面。
+    """
+    try:
+        from storage_utils import safe_write_json
+        if safe_write_json(path, obj):
+            return
+    except Exception:
+        pass
     try:
         _ensure_data_dir()
         with open(path, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[product_features] 保存失败（已降级内存）：{path} -> {type(e).__name__}: {e}")
 
 
 # ------------------------- 初始化与链接加载 -------------------------
