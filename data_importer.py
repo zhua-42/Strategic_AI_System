@@ -283,6 +283,27 @@ def aggregate_company_metrics(conn):
     return n
 
 
+def _norm_date(v):
+    """把 Excel 日期序列号 / 时间戳 / 字符串统一成 YYYY-MM-DD。"""
+    import datetime as _dt
+    if v is None:
+        return ""
+    s = str(v).strip()
+    if not s or s.lower() in ("nan", "nat", "none"):
+        return ""
+    # Excel 序列号（如 45856 -> 2025-07-16）
+    try:
+        f = float(s)
+        if 20000 < f < 80000:
+            return (_dt.date(1899, 12, 30) + _dt.timedelta(days=int(f))).strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    try:
+        return pd.to_datetime(s).strftime("%Y-%m-%d")
+    except Exception:
+        return s[:10]
+
+
 def import_quote_file(fn, conn, dry=False):
     """导入个股日行情（每个 sheet 一只股票）。"""
     fp = os.path.join(SRC_DIR, fn)
@@ -301,7 +322,7 @@ def import_quote_file(fn, conn, dry=False):
         code = str(df.iloc[0].get("证券代码", "")).strip()
         name = sheet.split(" ", 1)[-1] if " " in sheet else sheet
         for _, r in df.iterrows():
-            d = str(r.get("交易日期", ""))[:10]
+            d = _norm_date(r.get("交易日期"))
             if not d:
                 continue
             if not dry:
