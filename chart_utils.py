@@ -58,15 +58,28 @@ def sanitize_json(value: Any) -> Any:
     return value
 
 
+_KAI_FONT = "KaiTi, STKaiti, 楷体, SimKai, serif"
+
+
 def apply_plotly_theme(fig: Any) -> Any:
-    """Apply a compact, consistent theme while preserving chart-specific layout."""
+    """Apply a compact, consistent theme while preserving chart-specific layout.
+    图表字体统一使用「楷体」（KaiTi / STKaiti / 楷体）。"""
     try:
         fig.update_layout(
             template="plotly_white",
-            font=dict(family="Arial, Microsoft YaHei, sans-serif", color="#334155", size=11),
-            hoverlabel=dict(bgcolor="#ffffff", bordercolor="#cbd5e1", font_size=11),
-            legend=dict(itemclick="toggle", itemdoubleclick="toggleothers"),
+            font=dict(family=_KAI_FONT, color="#334155", size=11),
+            hoverlabel=dict(bgcolor="#ffffff", bordercolor="#cbd5e1",
+                            font=dict(family=_KAI_FONT, size=11)),
+            legend=dict(itemclick="toggle", itemdoubleclick="toggleothers",
+                        font=dict(family=_KAI_FONT)),
         )
+        try:
+            fig.update_xaxes(tickfont=dict(family=_KAI_FONT),
+                             title_font=dict(family=_KAI_FONT))
+            fig.update_yaxes(tickfont=dict(family=_KAI_FONT),
+                             title_font=dict(family=_KAI_FONT))
+        except Exception:
+            pass
     except Exception:
         # A chart should still render if a future Plotly version rejects one
         # optional layout attribute.
