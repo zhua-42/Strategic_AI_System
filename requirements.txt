@@ -11,6 +11,7 @@ matplotlib>=3.8.0
 mplfinance>=0.12.10b0
 squarify>=0.4.5
 kaleido==0.2.1
+# 注意：kaleido 仅用于 Plotly 导出 PNG，失败会自动回退 matplotlib（不阻塞）
 akshare>=1.18.0
 pandas>=2.0.0
 xlsxwriter>=3.2.0
@@ -18,17 +19,22 @@ openpyxl>=3.1.0
 xlrd>=2.0.1
 pdfplumber
 reportlab>=4.0.0
-# chromadb 固定到 0.5.x 稳定线：1.x 引入 Rust 绑定，在部分云端环境（如 Streamlit Cloud）
-# 初始化失败（AttributeError: del self.bindings，见 chroma-core/chroma#5868）。
-# 0.5.x 无 Rust 绑定，API（PersistentClient/get_or_create_collection/add/query）完全兼容。
-chromadb==0.5.23
-sentence-transformers>=2.7.0
 beautifulsoup4>=4.12.0
 lxml>=4.9.0
 Pillow>=10.0.0
-# 保险：若云端系统 sqlite3 < 3.35（chromadb 要求 >=3.35），用 pysqlite3-binary 兜底
-pysqlite3-binary; platform_system == "Linux"
 
-# Report verification and portable Kai PDF/PPT rendering
+# ============================================================
+# ⚠️ 内存优化说明（Streamlit Community 免费版限 1GB 内存）
+# ------------------------------------------------------------
+# 以下两个依赖是内存大头，已移除，改由内置 BM25 关键词检索替代：
+#   sentence-transformers  → 会拉 PyTorch（300~800MB）+ 模型（95~470MB）
+#   chromadb               → 依赖 onnxruntime（约 200MB）+ 原生绑定
+# 移除后预计节省约 1GB 内存，RAG 检索改用 knowledge/ 目录的 BM25 索引
+# （纯 Python 实现，零依赖、结果可解释）。若部署在内存更充裕的环境，
+# 取消下面两行注释即可恢复语义检索（代码会自动优先使用）。
+# sentence-transformers>=2.7.0
+# chromadb==0.5.23
+
+# Report verification and portable PDF/PPT rendering
 pypdf>=5.0.0
 pypdfium2>=4.30.0
