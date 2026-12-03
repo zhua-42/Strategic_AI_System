@@ -359,7 +359,41 @@ def render_chart_png(chart_type, data=None, is_company_mode=False, title="", sub
     # 研报增强图库（2026 新增：K线 / 营收利润双轴 / 树图 / 热力 / 漏斗 / 桑基）
     # ============================================================
     elif chart_type == "kline":
-        """K 线图（个股行情走势）：OHLC 蜡烛 + 成交量。"""
+        """K 线图（个股行情走势）：优先 mplfinance 专业版（均线+成交量），不可用时 matplotlib 手绘。"""
+        quotes = data.get("quotes", []) or []
+        if quotes:
+            try:
+                import mplfinance as mpf
+                import pandas as pd
+                _df = pd.DataFrame([{
+                    "Date": pd.to_datetime(q.get("date")),
+                    "Open": float(q.get("open") or 0),
+                    "High": float(q.get("high") or 0),
+                    "Low": float(q.get("low") or 0),
+                    "Close": float(q.get("close") or 0),
+                    "Volume": float(q.get("volume") or 0),
+                } for q in quotes])
+                _df = _df.dropna().sort_values("Date").set_index("Date").tail(60)
+                if len(_df) >= 3:
+                    fig = plt.figure(figsize=(8.6, 4.6), dpi=150, facecolor="white")
+                    mc = mpf.make_marketcolors(up=C_RED, down=C_GREEN, edge="inherit",
+                                               wick="inherit", volume="in")
+                    style = mpf.make_mpf_style(marketcolors=mc, facecolor="white",
+                                               figcolor="white", gridstyle="--",
+                                               gridcolor="#e2e8f0",
+                                               rc={"font.sans-serif": ["Noto Sans CJK SC", "Microsoft YaHei", "DejaVu Sans"],
+                                                   "axes.unicode_minus": False})
+                    mpf.plot(_df, type="candle", style=style, volume=True,
+                             mav=(5, 20), fig=fig,
+                             title=title or "个股行情 K 线图（含 MA5/MA20 与成交量）",
+                             ylabel="价格 (元)", ylabel_lower="成交量",
+                             tight_layout=True, warn_too_much_data=1000)
+                    png = _fig_png(fig)
+                    plt.close(fig)
+                    return png
+            except Exception as _mpf_err:
+                print(f"[kline] mplfinance 不可用，回退内置绘制: {_mpf_err}")
+        # 回退：内置 matplotlib 绘制
         fig = _make((8.4, 4.4))
         gs = fig.add_gridspec(2, 1, height_ratios=[3, 1], hspace=0.08)
         ax = fig.add_subplot(gs[0])
@@ -429,7 +463,7 @@ def render_chart_png(chart_type, data=None, is_company_mode=False, title="", sub
         ax.legend(fontsize=8.5, loc="upper left", frameon=False)
 
     elif chart_type == "treemap":
-        """矩形树图（营收结构/业务构成）。"""
+        """矩形树图（营收结构/业务构成）：优先 squarify 标准算法，不可用时内置切分。"""
         fig = _make((7.6, 4.4))
         ax = fig.add_subplot(111)
         items = data.get("items", []) or []
@@ -439,52 +473,76 @@ def render_chart_png(chart_type, data=None, is_company_mode=False, title="", sub
         else:
             items = sorted(items, key=lambda x: -float(x.get("value", 0)))[:14]
             total = sum(float(i.get("value", 0)) for i in items) or 1
-            # squarify 算法（内置实现，避免额外依赖）
             colors = [C_NAVY, C_BLUE, C_TEAL, C_GREEN, C_AMBER, C_PURPLE, "#64748b",
                       "#0ea5e9", "#14b8a6", "#f59e0b", "#8b5cf6", "#64748b", "#94a3b8", "#cbd5e1"]
+            names = [str(i.get("name", "")) for i in items]
+            vals = [float(i.get("value", 0)) for i in items]
 
-            def _layout(vals, x, y, w, h, out):
-                if not vals:
-                    return
-                if len(vals) == 1:
-                    out.append((x, y, w, h, vals[0][0]))
-                    return
-                # 简化：按比例切一半
-                s = sum(v for _, v in vals)
-                acc = 0
-                cut = len(vals)
-                for idx, (_, v) in enumerate(vals):
-                    acc += v
-                    if acc >= s / 2:
-                        cut = idx + 1
-                        break
-                left, right = vals[:cut], vals[cut:]
-                if not right:
-                    out.append((x, y, w, h, left[0][0]))
-                    return
-                lsum = sum(v for _, v in left)
-                if w >= h:
-                    lw = w * lsum / s
-                    _layout(left, x, y, lw, h, out)
-                    _layout(right, x + lw, y, w - lw, h, out)
-                else:
-                    lh = h * lsum / s
-                    _layout(left, x, y, w, lh, out)
-                    _layout(right, x, y + lh, w, h - lh, out)
+            # 优先 squarify（标准矩形树图算法）
+            rects, used_squarify = None, False
+            try:
+                import squarify
+                rects = squarify.normalize_sizes(vals, 1, 1)
+                rects = squarify.squarify(rects, 0, 0, 1, 1)
+                used_squarify = True
+            except Exception as _sq_err:
+                print(f"[treemap] squarify 不可用，回退内置算法: {_sq_err}")
 
-            flat = [(i.get("name", ""), float(i.get("value", 0))) for i in items]
-            rects = []
-            _layout(flat, 0, 0, 1, 1, rects)
-            for idx, (rx, ry, rw, rh, name) in enumerate(rects):
-                color = colors[idx % len(colors)]
-                ax.add_patch(plt.Rectangle((rx, ry), rw, rh, facecolor=color,
-                                           edgecolor="white", linewidth=2, alpha=0.9))
-                val = dict(flat)[name] if name in dict(flat) else 0
-                pct = val / total * 100
-                if rw * rh > 0.02:
-                    ax.text(rx + rw / 2, ry + rh / 2, f"{str(name)[:8]}\n{pct:.1f}%",
-                            ha="center", va="center", fontsize=8.5 if rw * rh > 0.05 else 7,
-                            color="white", fontweight="bold")
+            if used_squarify:
+                for idx, (r, name, val) in enumerate(zip(rects, names, vals)):
+                    x0, y0 = r.get("x", 0), r.get("y", 0)
+                    dx, dy = r.get("dx", 0), r.get("dy", 0)
+                    ax.add_patch(plt.Rectangle((x0, y0), dx, dy,
+                                               facecolor=colors[idx % len(colors)],
+                                               edgecolor="white", linewidth=2, alpha=0.92))
+                    pct = val / total * 100
+                    if dx * dy > 0.015:
+                        ax.text(x0 + dx / 2, y0 + dy / 2,
+                                f"{name[:8]}\n{pct:.1f}%\n{val:,.0f}",
+                                ha="center", va="center",
+                                fontsize=8.5 if dx * dy > 0.04 else 7,
+                                color="white", fontweight="bold")
+            else:
+                # 内置回退：递归二分切分
+                def _layout(items_v, x, y, w, h, out):
+                    if not items_v:
+                        return
+                    if len(items_v) == 1:
+                        out.append((x, y, w, h, items_v[0][0], items_v[0][1]))
+                        return
+                    s = sum(v for _, v in items_v)
+                    acc, cut = 0, len(items_v)
+                    for idx2, (_, v) in enumerate(items_v):
+                        acc += v
+                        if acc >= s / 2:
+                            cut = idx2 + 1
+                            break
+                    left, right = items_v[:cut], items_v[cut:]
+                    if not right:
+                        out.append((x, y, w, h, left[0][0], left[0][1]))
+                        return
+                    lsum = sum(v for _, v in left)
+                    if w >= h:
+                        lw = w * lsum / s
+                        _layout(left, x, y, lw, h, out)
+                        _layout(right, x + lw, y, w - lw, h, out)
+                    else:
+                        lh = h * lsum / s
+                        _layout(left, x, y, w, lh, out)
+                        _layout(right, x, y + lh, w, h - lh, out)
+
+                flat = list(zip(names, vals))
+                rr = []
+                _layout(flat, 0, 0, 1, 1, rr)
+                for idx, (rx, ry, rw, rh, name, val) in enumerate(rr):
+                    ax.add_patch(plt.Rectangle((rx, ry), rw, rh, facecolor=colors[idx % len(colors)],
+                                               edgecolor="white", linewidth=2, alpha=0.9))
+                    pct = val / total * 100
+                    if rw * rh > 0.02:
+                        ax.text(rx + rw / 2, ry + rh / 2, f"{str(name)[:8]}\n{pct:.1f}%",
+                                ha="center", va="center", fontsize=8.5 if rw * rh > 0.05 else 7,
+                                color="white", fontweight="bold")
+
             ax.set_xlim(0, 1)
             ax.set_ylim(0, 1)
             ax.axis("off")
