@@ -281,29 +281,65 @@ def _llm_extract_company(text, client):
         return []
 
 
-def parse_uploaded_file(uploaded_file, client):
-    """解析上传文件，返回 {"companies": [...], "report_text": "...", "error": "..."}。"""
+def parse_uploaded_file(uploaded_file, client, progress_callback=None):
+    """
+    解析上传文件，返回 {"companies": [...], "report_text": "...", "error": "..."}。
+    progress_callback(pct: int, label: str) 可选：分阶段汇报进度（0~100），
+    供页面显示用户可见的解析进度条。
+    """
     result = {"companies": [], "report_text": "", "error": ""}
+
+    def _prog(pct, label):
+        if progress_callback:
+            try:
+                progress_callback(int(pct), label)
+            except Exception:
+                pass
+
     try:
+        _prog(3, "读取文件内容")
         name = (uploaded_file.name or "").lower()
         raw = uploaded_file.getvalue()
+        _prog(10, f"已读取 {len(raw) / 1024:.1f} KB，开始解析")
         if name.endswith(".csv"):
+            _prog(30, "解析 CSV 表格")
             df = pd.read_csv(io.BytesIO(raw))
+            _prog(70, "识别公司财务字段")
             result["companies"] = _df_to_companies(df)
+            _prog(100, "解析完成")
         elif name.endswith((".xlsx", ".xls")):
+            _prog(30, "解析 Excel 表格")
             df = pd.read_excel(io.BytesIO(raw))
+            _prog(70, "识别公司财务字段")
             result["companies"] = _df_to_companies(df)
+            _prog(100, "解析完成")
         elif name.endswith(".pdf"):
+            _prog(15, "打开 PDF 文档")
             with pdfplumber.open(io.BytesIO(raw)) as pdf:
-                text = "\n".join((p.extract_text() or "") for p in pdf.pages)
+                total = len(pdf.pages)
+                _prog(20, f"PDF 共 {total} 页，开始逐页提取文本")
+                texts = []
+                # 每页汇报一次进度（15% ~ 75% 区间）
+                for i, page in enumerate(pdf.pages):
+                    texts.append(page.extract_text() or "")
+                    if total > 0:
+                        pct = 20 + int(55 * (i + 1) / total)
+                        _prog(pct, f"提取文本 {i + 1}/{total} 页")
+                text = "\n".join(texts)
             text = text.strip()
             if len(text) < 100:
                 result["error"] = "PDF 可提取文本过少，可能是扫描版，请改用 XLSX/CSV 数据表"
+                _prog(100, "解析完成（文本过少）")
             else:
+                _prog(78, f"已提取 {len(text)} 字，AI 结构化抽取财务指标（约 10~30 秒）")
                 result["report_text"] = text[:30000]
                 result["companies"] = _llm_extract_company(text, client)
+                _prog(98, "AI 抽取完成，整理结果")
+                _prog(100, "解析完成")
         else:
             result["error"] = "仅支持 PDF / XLSX / CSV 文件"
+            _prog(100, "不支持的文件类型")
     except Exception as e:
         result["error"] = f"解析失败：{e}"
+        _prog(100, "解析失败")
     return result
