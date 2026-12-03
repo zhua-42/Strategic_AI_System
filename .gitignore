@@ -12,6 +12,8 @@ venv.bak/
 # 本地运行时生成的数据
 data/
 vector_db/
+# 运行时自动下载的年报/季报 PDF（体积大，云端按需重新下载）
+knowledge/financial_report/*.pdf
 
 # 操作系统文件
 .DS_Store
