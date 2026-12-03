@@ -42,24 +42,29 @@ C_HEADER_BG = "#0F2A5C" # 表头底色
 FONT_BUNDLED = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "assets", "fonts", "LXGWWenKai-Regular.ttf")
 FONT_CANDIDATES = [
-    FONT_BUNDLED,
-    r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
-    r"C:\Windows\Fonts\msyh.ttc",
-    r"C:\Windows\Fonts\simhei.ttf",
-    "Noto Sans CJK SC", "LXGW WenKai", "SimHei", "WenQuanYi Zen Hei",
+    # 图表统一使用「楷体」：优先打包楷体字体，其次 Windows 系统楷体（simkai/KaiTi）
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "fonts", "KaiTi.ttf"),
+    r"C:\Windows\Fonts\simkai.ttf",       # 楷体（Windows）
+    r"C:\Windows\Fonts\KaiTi.ttf",
+    r"C:\Windows\Fonts\楷体.ttf",
+    r"C:\Windows\Fonts\STKAITI.TTF",      # 华文楷体
+    "KaiTi", "SimKai", "STKaiti", "楷体", "KaiTi_GB2312",
+    FONT_BUNDLED,                          # 兜底：内置思源黑体
+    "Noto Sans CJK SC", "Microsoft YaHei", "SimHei", "DejaVu Sans",
 ]
 
 _FONT_CACHE = {"name": None, "props": None}
 
 
 def setup_font():
-    """注册中文字体，返回 matplotlib FontProperties（缓存）。"""
+    """注册中文字体（图表统一楷体），返回 matplotlib FontProperties（缓存）。"""
     if _FONT_CACHE["props"] is not None:
         return _FONT_CACHE["props"]
     import matplotlib
     from matplotlib import font_manager as fm
 
     chosen = None
+    # 1) 文件路径候选（楷体优先）
     for cand in FONT_CANDIDATES:
         try:
             if isinstance(cand, str) and os.path.isfile(cand):
@@ -69,9 +74,10 @@ def setup_font():
                 break
         except Exception:
             continue
+    # 2) 字体名候选
     if chosen is None:
         for name in FONT_CANDIDATES:
-            if not isinstance(name, str) or not os.path.exists(name):
+            if isinstance(name, str) and not os.path.exists(name):
                 try:
                     fm.fontManager.findfont(name, fallback_to_default=False)
                     chosen = (None, name)
@@ -81,6 +87,7 @@ def setup_font():
     if chosen is None:
         chosen = (None, "DejaVu Sans")
     matplotlib.rcParams["font.sans-serif"] = [chosen[1], "DejaVu Sans"]
+    matplotlib.rcParams["font.family"] = "sans-serif"
     matplotlib.rcParams["axes.unicode_minus"] = False
     props = fm.FontProperties(fname=chosen[0]) if chosen[0] else fm.FontProperties(family=chosen[1])
     _FONT_CACHE["props"] = props
