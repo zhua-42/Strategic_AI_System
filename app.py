@@ -80,6 +80,7 @@ import learning_data as ldata
 import news_fetcher as nf
 import web_reader as wr
 import leader_compare as lc
+import report_downloader as rdl
 import finance_workbench as fw
 
 # --- 1. 基础配置与环境加载 ---
@@ -904,6 +905,42 @@ def get_company_data(company_name):
         print(f"检索 SQLite 个股报错: {e}")
     return None
 
+def get_company_revenue_series(company_name, years_back=5):
+    """
+    从 456 导入的 financial_statements 明细生成公司多年营收/净利润/净利率序列。
+    返回 {"years": [...], "revenue": [...], "profit": [...], "margin": [...]} 或 {}
+    """
+    try:
+        import report_downloader as _rdl
+        code = _rdl._get_stock_code(company_name)
+        if not code:
+            return {}
+        conn = sqlite3.connect("financial_research.db")
+        cur = conn.cursor()
+        # 取每年年报（Accper 形如 YYYY-12-31）的营收与净利润
+        rows = cur.execute(
+            """SELECT substr(accper,1,4) AS y,
+                      SUM(CASE WHEN item='营业总收入' THEN value ELSE 0 END),
+                      SUM(CASE WHEN item='净利润' THEN value ELSE 0 END)
+               FROM financial_statements
+               WHERE stkcd=? AND stmt_type='income' AND substr(accper,6,2)='12'
+               GROUP BY y ORDER BY y DESC LIMIT ?""",
+            (code, int(years_back))).fetchall()
+        conn.close()
+        rows = [r for r in rows if r[1] and r[1] > 0]
+        if not rows:
+            return {}
+        rows = sorted(rows, key=lambda x: x[0])
+        years = [r[0] for r in rows]
+        rev = [round(float(r[1]) / 1e8, 2) for r in rows]
+        profit = [round(float(r[2] or 0) / 1e8, 2) for r in rows]
+        margin = [round((float(r[2] or 0) / float(r[1])) * 100, 2) if r[1] else 0 for r in rows]
+        return {"years": years, "revenue": rev, "profit": profit, "margin": margin}
+    except Exception as e:
+        print(f"[revenue series] {e}")
+        return {}
+
+
 def get_judge_reference(industry):
     conn = sqlite3.connect("financial_research.db")
     cursor = conn.cursor()
@@ -1548,19 +1585,31 @@ with st.sidebar:
             _fid = f"{up_file.name}_{up_file.size}"
             if st.session_state.get("uploaded_file_id") != _fid:
                 st.session_state["uploaded_file_id"] = _fid
+                # 用户可见的解析进度条
+                _up_progress = st.progress(0, text="准备解析上传文件…")
+                _up_status = st.empty()
+
+                def _up_cb(pct, label):
+                    try:
+                        _up_progress.progress(min(max(int(pct), 0), 100) / 100.0,
+                                              text=f"{label}　【{int(pct)}%】")
+                    except Exception:
+                        pass
+
                 with st.spinner("正在解析上传文件，请稍候..."):
-                    _parse_result = pf.parse_uploaded_file(up_file, client)
+                    _parse_result = pf.parse_uploaded_file(up_file, client, progress_callback=_up_cb)
+                _up_progress.progress(1.0, text="✅ 解析完成")
                 if _parse_result["error"]:
-                    st.error(_parse_result["error"])
+                    _up_status.error(_parse_result["error"])
                 st.session_state["uploaded_companies"] = _parse_result["companies"]
                 st.session_state["uploaded_report_text"] = _parse_result["report_text"]
                 if _parse_result["companies"]:
                     _names = "、".join(c["name"] for c in _parse_result["companies"])
-                    st.success(f"已解析 {len(_parse_result['companies'])} 家公司财务数据：{_names}")
+                    _up_status.success(f"已解析 {len(_parse_result['companies'])} 家公司财务数据：{_names}")
                 if _parse_result["report_text"]:
-                    st.success(f"已提取年报文本 {len(_parse_result['report_text'])} 字，将作为分析参考资料")
+                    _up_status.success(f"已提取年报文本 {len(_parse_result['report_text'])} 字，将作为分析参考资料")
                 if not _parse_result["companies"] and not _parse_result["report_text"] and not _parse_result["error"]:
-                    st.warning("未识别到有效字段，请确认表头包含：公司 / ROE / 净利润率 / 资产周转率 / 权益乘数 / 经营现金流")
+                    _up_status.warning("未识别到有效字段，请确认表头包含：公司 / ROE / 净利润率 / 资产周转率 / 权益乘数 / 经营现金流")
     # --- 🌟 数据新鲜度卡片 + 手动刷新（真实数据底座） ---
     with st.expander("📅 数据底座与刷新", expanded=False):
         _meta = du.read_meta()
@@ -1777,6 +1826,37 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
     leader_payload = lc.build_leader_payload(aligned_industry)
     if leader_payload.get("ok"):
         log_callback(f"🏆 [Leader Compare] 龙头对比已生成：{'、'.join(leader_payload.get('companies', [])[:4])}")
+
+    # 📄 自动下载公司定期报告（年报/季报）并解析入库
+    report_digest = ""
+    report_files = []
+    _kline_quotes = []
+    if company_name:
+        _set_progress(15, "📄 自动下载公司年报/季报（巨潮/东财）")
+        try:
+            log_callback(f"📄 [Report Downloader] 正在自动下载「{company_name}」的年报/季报…")
+            _dl = rdl.download_and_index(company_name, kinds=("年报", "季报"), max_files=2)
+            report_files = _dl.get("files", []) or []
+            report_digest = _dl.get("text", "") or ""
+            if report_files:
+                log_callback(f"📄 [Report Downloader] 已下载 {len(report_files)} 份报告："
+                             + "、".join(os.path.basename(f["path"]) for f in report_files[:2]))
+            elif report_digest:
+                log_callback(f"📄 [Report Downloader] 报告 PDF 未获取到，已用本地财务数据兜底（{len(report_digest)} 字）")
+            else:
+                log_callback("📄 [Report Downloader] 未获取到定期报告（数据源限制，不影响主流程）")
+        except Exception as _dl_err:
+            log_callback(f"📄 [Report Downloader] 下载异常（不影响主流程）：{str(_dl_err)[:80]}")
+
+        # 📈 读取个股 K 线行情（本地库 → 在线接口自动回退）
+        try:
+            _kline_quotes = rdl.fetch_stock_quotes(company_name, days=60)
+            if _kline_quotes:
+                log_callback(f"📈 [Kline] 已加载 {len(_kline_quotes)} 条日行情数据")
+            else:
+                log_callback("📈 [Kline] 暂无行情数据（本地无量且在线接口不可达），K线图将跳过")
+        except Exception as _kl_err:
+            print(f"[Kline] 读取行情失败: {_kl_err}")
 
     # 🧠 系统方法库调用：按研究任务自动检索注入学习资料（Forage 案例 + 行研方法论）
     _set_progress(16, "🧠 检索系统方法论知识库（Forage 案例 + 行研方法论）")
@@ -2106,6 +2186,9 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
     ======== 网页数据摘录（新闻正文/表格/图表数据，可引用）========
     {web_page_summary if web_page_summary else "（无）"}
 
+    ======== 公司定期报告数据（系统自动下载的年报/季报，或本地财务数据）========
+    {report_digest[:6000] if report_digest else "（本次未获取到定期报告原文，请基于财务数据库指标分析）"}
+
     自评检验结果反馈：
     {res_verifier}
 
@@ -2161,6 +2244,11 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
             "news_source_status": _news_bundle.get("source_status", []),
             "leader_data": leader_payload,
             "web_page_summary": web_page_summary,
+            "report_digest": report_digest,
+            "report_files": [os.path.basename(f["path"]) for f in report_files],
+            "kline_quotes": _kline_quotes,
+            "company_revenue_series": get_company_revenue_series(company_name) if company_name else {},
+            "leader_series": leader_payload if leader_payload.get("ok") else {},
         }
     else:
         base_size = 500 if "银" in db_data["industry_name"] or "白酒" in db_data["industry_name"] else 200
@@ -2199,6 +2287,10 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
             "news_source_status": _news_bundle.get("source_status", []),
             "leader_data": leader_payload,
             "web_page_summary": web_page_summary,
+            "report_digest": report_digest,
+            "report_files": [os.path.basename(f["path"]) for f in report_files],
+            "kline_quotes": _kline_quotes,
+            "leader_series": leader_payload if leader_payload.get("ok") else {},
         }
 
     final_text = f"{res_report}\n\n```json\n{json.dumps(chart_data)}\n```"
@@ -2332,11 +2424,27 @@ with col_main:
                     _stored = 0
                     _f_note = []
                     os.makedirs("knowledge/gap_uploads", exist_ok=True)
-                    for _upf in _gap_files:
+                    # 用户可见的多文件解析进度条（总进度按文件数加权）
+                    _gap_total = len(_gap_files)
+                    _gap_progress = st.progress(0, text=f"准备解析 {_gap_total} 个文件…")
+                    for _fi, _upf in enumerate(_gap_files):
                         try:
                             with open(os.path.join("knowledge", "gap_uploads", _upf.name), "wb") as _fh:
                                 _fh.write(_upf.getvalue())
-                            _res = pf.parse_uploaded_file(_upf, client)
+
+                            # 单文件内进度映射到总进度的当前文件区间
+                            def _file_cb(pct, label, _fi=_fi, _total=_gap_total, _name=_upf.name):
+                                try:
+                                    base = _fi / _total * 100.0
+                                    span = 100.0 / _total
+                                    overall = base + span * (int(pct) / 100.0)
+                                    _gap_progress.progress(
+                                        min(overall, 100.0) / 100.0,
+                                        text=f"[{_fi + 1}/{_total}] {_name} · {label}　【总进度 {overall:.0f}%】")
+                                except Exception:
+                                    pass
+
+                            _res = pf.parse_uploaded_file(_upf, client, progress_callback=_file_cb)
                             if _res.get("companies"):
                                 _uc = st.session_state.setdefault("uploaded_companies", [])
                                 for _c in _res["companies"]:
@@ -2352,6 +2460,7 @@ with col_main:
                             _stored += 1
                         except Exception as _upe:
                             _f_note.append(f"{_upf.name}：保存失败 {_upe}")
+                    _gap_progress.progress(1.0, text="✅ 全部文件解析完成")
                     st.session_state["gap_uploaded_note"] = "；".join(_f_note) or "文件已保存"
                     st.rerun()
             _go_c, _skip_c = st.columns(2)
@@ -2825,6 +2934,75 @@ with col_main:
                 st.markdown('</div>', unsafe_allow_html=True)
 
         # ============================================================
+        # 📈 研报增强图表：K线 / 营收利润趋势 / 龙头指标热力图
+        # ============================================================
+        _kq_data = data.get("kline_quotes", []) or []
+        if _kq_data:
+            with st.container():
+                st.markdown('<div class="chart-box">', unsafe_allow_html=True)
+                st.write(f"#### 📈 {data.get('company_name','个股')} 行情 K 线走势（近 {len(_kq_data)} 个交易日）")
+                _stq = sorted(_kq_data, key=lambda x: str(x.get("date", "")))
+                _kfig = go.Figure()
+                _kfig.add_trace(go.Candlestick(
+                    x=[q["date"] for q in _stq],
+                    open=[q["open"] for q in _stq], high=[q["high"] for q in _stq],
+                    low=[q["low"] for q in _stq], close=[q["close"] for q in _stq],
+                    name="K线",
+                    increasing_line_color="#C0392B", decreasing_line_color="#0d9488",
+                ))
+                _kfig.update_layout(title="日 K 线（红涨绿跌）", height=360,
+                                    xaxis_rangeslider_visible=False,
+                                    margin=dict(l=10, r=10, t=50, b=10))
+                st.plotly_chart(_kfig, use_container_width=True, key="kline_chart")
+                st.caption("📚 数据来源：456 行业数据导入的日行情表（OHLC + 成交量）")
+                _kpng = rex.render_chart_png("kline", {"quotes": _stq}, title="个股 K 线走势")
+                if _kpng:
+                    st.download_button("📈 导出 K 线图为 PNG", data=_kpng,
+                                       file_name="kline_chart.png", mime="image/png", key="dl_kline_png")
+                st.markdown('</div>', unsafe_allow_html=True)
+
+        if is_company_mode:
+            _rev_data = data.get("company_revenue_series") or {}
+            if _rev_data.get("years"):
+                with st.container():
+                    st.markdown('<div class="chart-box">', unsafe_allow_html=True)
+                    st.write("#### 📊 营业收入与净利润趋势（成长性分析）")
+                    _rfig = go.Figure()
+                    _rfig.add_trace(go.Bar(name="营业收入", x=_rev_data["years"], y=_rev_data["revenue"],
+                                           marker_color="#0F2A5C"))
+                    _rfig.add_trace(go.Bar(name="净利润", x=_rev_data["years"], y=_rev_data["profit"],
+                                           marker_color="#0d9488"))
+                    if _rev_data.get("margin"):
+                        _rfig.add_trace(go.Scatter(name="净利率(%)", x=_rev_data["years"],
+                                                   y=_rev_data["margin"], yaxis="y2",
+                                                   mode="lines+markers", line=dict(color="#E67E22", width=3)))
+                    _rfig.update_layout(title="营收 / 净利润 / 净利率", barmode="group", height=340,
+                                        yaxis=dict(title="金额(亿元)"),
+                                        yaxis2=dict(title="净利率(%)", overlaying="y", side="right"),
+                                        margin=dict(l=10, r=10, t=50, b=10))
+                    st.plotly_chart(_rfig, use_container_width=True, key="rev_profit_chart")
+                    st.caption("📚 数据来源：公司财务数据（456 导入 / 财报）")
+                    st.markdown('</div>', unsafe_allow_html=True)
+
+        _leader_h = data.get("leader_data", {}) or {}
+        if _leader_h.get("ok") and _leader_h.get("companies"):
+            try:
+                _comps_h = _leader_h.get("companies", [])
+                _metrics_h = [m for m in _leader_h.get("metrics", []) if m in ("ROE(%)", "毛利率(%)", "净利率(%)", "EPS(元)")]
+                _mat_h = [[float(_leader_h["values"].get(c, {}).get(m, 0)) for m in _metrics_h] for c in _comps_h]
+                if _mat_h and _metrics_h:
+                    _hfig = go.Figure(data=go.Heatmap(
+                        z=_mat_h, x=_metrics_h, y=_comps_h, colorscale="RdYlGn",
+                        text=[[f"{v:.1f}" for v in row] for row in _mat_h], texttemplate="%{text}",
+                    ))
+                    _hfig.update_layout(title="龙头公司指标热力图（颜色越绿越优）", height=320,
+                                        margin=dict(l=10, r=10, t=50, b=10))
+                    st.plotly_chart(_hfig, use_container_width=True, key="leader_heatmap_chart")
+                    st.caption("📚 数据来源：东方财富财务摘要接口 / 456 数据导入")
+            except Exception as _hx:
+                print(f"[heatmap render] {_hx}")
+
+        # ============================================================
         # 📰 最新新闻与公告板块（网站自身搜索能力 · 实时公开信息）
         # ============================================================
         _news_list = data.get("news_items", []) or []
@@ -3067,6 +3245,39 @@ with col_main:
                     _ci["news"] = {"title": "新闻/公告来源分布", "caption": "实时抓取来源占比（东方财富/搜狗/财新等）",
                                    "png": _png, "source": "东方财富公告大全 / 7×24快讯 / 搜狗新闻 / 财新网",
                                    "notes": [f"共 {len(_news_x)} 条实时信息", "来源链接见报告正文新闻板块"]}
+
+                # ===== 研报增强图库（K线 / 营收利润 / 树图 / 热力图 / 漏斗） =====
+                _kq = data.get("kline_quotes", []) or []
+                if _kq:
+                    _png = rex.render_chart_png("kline", {"quotes": _kq},
+                                                title=f"{data.get('company_name','个股')} 近{len(_kq)}日 K 线走势")
+                    _ci["kline"] = {"title": "个股 K 线走势", "caption": f"近 {len(_kq)} 个交易日 OHLC 与成交量",
+                                    "png": _png, "source": "456 行业数据导入（日行情表）",
+                                    "notes": ["红涨绿跌（A股习惯）", "上方K线+下方成交量"]}
+                # 营收利润趋势（行业模式用市场规模，公司模式用财务）
+                if is_company_mode:
+                    _rev = data.get("company_revenue_series") or {}
+                    if _rev.get("years"):
+                        _png = rex.render_chart_png("rev_profit", _rev, title="营业收入与净利润趋势")
+                        _ci["revprofit"] = {"title": "营收与净利润趋势", "caption": "成长性：收入与利润双轴",
+                                            "png": _png, "source": "公司财务数据（456导入/财报）",
+                                            "notes": ["柱状=营收/净利润，折线=净利率"]}
+                # 树图：营收构成（用 456 三表营业成本/费用拆解近似）
+                _leader_y = data.get("leader_data", {}) or {}
+                if _leader_y.get("ok") and _leader_y.get("series"):
+                    # 热力图：龙头 × 指标
+                    try:
+                        _comps = _leader_y.get("companies", [])
+                        _metrics = [m for m in _leader_y.get("metrics", []) if m in ("ROE(%)", "毛利率(%)", "净利率(%)")]
+                        _matrix = [[float(_leader_y["values"].get(c, {}).get(m, 0)) for m in _metrics] for c in _comps]
+                        _png = rex.render_chart_png("heatmap", {"rows": _comps, "cols": _metrics,
+                                                                "matrix": _matrix},
+                                                    title="龙头公司指标热力图")
+                        _ci["heatmap"] = {"title": "龙头指标热力图", "caption": f"{_leader_y.get('industry','')} · 多公司×多指标",
+                                          "png": _png, "source": "东方财富财务摘要接口 / 456 数据导入",
+                                          "notes": ["颜色越绿指标越优", "用于快速识别相对强弱"]}
+                    except Exception as _he:
+                        print(f"[heatmap] 跳过: {_he}")
                 _gap_texts = ["• " + g["item"] + f"（{g['status']}）" + (f"：{g['reason']}" if g.get("reason") else "")
                               for g in data.get("data_gaps", [])]
                 _meta = data.get("report_meta", {})
