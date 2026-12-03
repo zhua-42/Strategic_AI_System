@@ -75,19 +75,26 @@ def _get_stock_code(company_name):
         conn.close()
     except Exception:
         pass
-    # 2) 申万行业映射表（本地 xlsx，含公司简称与代码）
+    # 2) 申万行业映射表（本地 xlsx，含公司简称与股票代码）
     try:
         import pandas as pd
         mp = os.path.join(BASE_DIR, "knowledge", "industry", "最新个股申万行业分类(完整版-截至7月末).xlsx")
         if os.path.exists(mp):
             df = pd.read_excel(mp, dtype=str)
             df.columns = [c.strip() for c in df.columns]
-            code_col = next((c for c in df.columns if "代码" in c or "Code" in c), None)
+            # 关键：优先精确匹配「股票代码」，避免误取「行业代码」等列
+            code_col = None
+            for cand in ("股票代码", "证券代码", "代码", "Code"):
+                if cand in df.columns:
+                    code_col = cand
+                    break
             name_col = next((c for c in df.columns if "简称" in c or "名称" in c), None)
             if code_col and name_col:
                 hit = df[df[name_col].astype(str).str.contains(name, na=False)]
                 if not hit.empty:
-                    return str(hit.iloc[0][code_col]).split(".")[0].zfill(6)
+                    raw = str(hit.iloc[0][code_col]).split(".")[0].strip()
+                    if raw and raw.lower() not in ("nan", "none", ""):
+                        return raw.zfill(6)
     except Exception:
         pass
     # 3) 在线查询（akshare 全市场名单，带缓存）
@@ -224,26 +231,54 @@ def _download_pdf(url, timeout=45):
 def download_company_reports(company_name, kinds=("年报", "季报"), max_files=2, save=True):
     """
     下载某公司最新定期报告 PDF。
-    返回 {"ok", "code", "files": [{"path","title","date","kind","size"}], "note"}
+    数据源优先级：
+      1) 巨潮官方 API（p_info3015 返回 PDF 直链，最可靠、最权威）
+      2) 东方财富公告 PDF 直链
+      3) 巨潮资讯公告查询（adjunctUrl）
+    返回 {"ok", "code", "files": [...], "note", "source"}
     """
-    result = {"ok": False, "code": "", "files": [], "note": ""}
+    result = {"ok": False, "code": "", "files": [], "note": "", "source": ""}
     code = _get_stock_code(company_name)
     if not code:
         result["note"] = f"未找到「{company_name}」的股票代码"
         return result
     result["code"] = code
 
-    # 多源获取公告列表
-    candidates = []
-    em_list = _fetch_em_announcements(code)
-    candidates += [(it, "em") for it in em_list]
-    if not candidates or not _pick_periodic(em_list, "em"):
-        cn_list = _fetch_cninfo_announcements(code)
-        candidates += [(it, "cninfo") for it in cn_list]
-
     picked = []
-    for it, src in candidates:
-        picked += _pick_periodic([it], src)
+    # ---------- 1) 巨潮官方 API：PDF 直链（最优） ----------
+    try:
+        import cninfo_client as cnii
+        if cnii.has_token():
+            _kinds_cn = []
+            for k in kinds:
+                if k == "年报":
+                    _kinds_cn += ["年度报告"]
+                elif k == "季报":
+                    _kinds_cn += ["季度报告", "半年度报告", "中期报告"]
+            _reports = cnii.fetch_periodic_reports_pdf(code, kinds=tuple(_kinds_cn),
+                                                       limit=max_files + 2)
+            for r in _reports:
+                kind = "年报" if "年度报告" in r["title"] else "季报"
+                picked.append({"title": r["title"], "date": r["date"],
+                               "url": r["url"], "kind": kind, "src": "巨潮官方API"})
+            if picked:
+                _log(f"巨潮官方 API 返回 {len(picked)} 份定期报告 PDF 直链")
+    except Exception as e:
+        _log(f"巨潮 API 获取报告失败: {e}")
+
+    # ---------- 2/3) 东财 + 巨潮网页（回退） ----------
+    if not picked:
+        candidates = []
+        em_list = _fetch_em_announcements(code)
+        candidates += [(it, "em") for it in em_list]
+        if not candidates or not _pick_periodic(em_list, "em"):
+            cn_list = _fetch_cninfo_announcements(code)
+            candidates += [(it, "cninfo") for it in cn_list]
+        for it, src in candidates:
+            picked += _pick_periodic([it], src)
+        if picked:
+            result["source"] = "东财/巨潮网页"
+
     # 按 kind 过滤 + 去重
     seen = set()
     final = []
@@ -258,6 +293,8 @@ def download_company_reports(company_name, kinds=("年报", "季报"), max_files
     if not final:
         result["note"] = "公告列表中未找到年度/季度报告"
         return result
+    if not result["source"] and final and final[0].get("src"):
+        result["source"] = final[0]["src"]
 
     os.makedirs(SAVE_DIR, exist_ok=True)
     downloaded = []
@@ -274,15 +311,16 @@ def download_company_reports(company_name, kinds=("年报", "季报"), max_files
             with open(path, "wb") as f:
                 f.write(pdf)
             downloaded.append({"path": path, "title": p["title"], "date": p.get("date", ""),
-                               "kind": p["kind"], "size": len(pdf)})
-            _log(f"已下载 {fname} ({len(pdf)/1024:.0f} KB)")
+                               "kind": p["kind"], "size": len(pdf),
+                               "source": p.get("src", result["source"])})
+            _log(f"已下载 {fname} ({len(pdf)/1024:.0f} KB) 来源={p.get('src', result['source'])}")
         except Exception as e:
             _log(f"保存失败 {fname}: {e}")
 
     result["files"] = downloaded
     result["ok"] = bool(downloaded)
-    result["note"] = (f"成功下载 {len(downloaded)} 份定期报告" if downloaded
-                      else "找到报告但 PDF 下载失败（数据源限制）")
+    result["note"] = (f"成功下载 {len(downloaded)} 份定期报告（来源：{result['source'] or '自动'}）"
+                      if downloaded else "找到报告但 PDF 下载失败（数据源限制）")
     return result
 
 
