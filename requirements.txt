@@ -7,6 +7,9 @@ urllib3>=2.0.0
 python-docx>=1.2.0
 python-pptx>=1.0.2
 matplotlib>=3.8.0
+# 专业研报图表库：mplfinance（K线+均线）、squarify（标准矩形树图）
+mplfinance>=0.12.10b0
+squarify>=0.4.5
 kaleido==0.2.1
 akshare>=1.18.0
 pandas>=2.0.0
