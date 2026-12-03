@@ -598,9 +598,18 @@ if embedding_model is None:
 
 
 def _start_rag_background():
-    """Only start the heavyweight semantic worker when the AI page is used."""
+    """
+    仅当显式启用语义检索时才启动重型模型下载。
+    内存优化：Streamlit Community 限 1GB，PyTorch + 模型会直接超限，
+    因此默认**不启动**后台下载，统一使用 BM25 关键词检索。
+    若部署环境内存充裕，设置环境变量 SAS_ENABLE_SEMANTIC=1 可恢复。
+    """
     global _RAG_THREAD_STARTED
     if _RAG_THREAD_STARTED or embedding_model is not None:
+        return
+    if os.getenv("SAS_ENABLE_SEMANTIC", "0") != "1":
+        _RAG_STATE["status"] = "bm25"
+        _RAG_STATE["note"] = "BM25 关键词检索（内存优化模式）"
         return
     _RAG_THREAD_STARTED = True
     _RAG_STATE["status"] = "downloading"
@@ -614,28 +623,39 @@ def _start_rag_background():
 # 侧边栏状态提示（每次 rerun 同步状态）
 _sync_rag_state()
 if embedding_model is None:
-    if _RAG_STATE["status"] == "downloading":
-        st.sidebar.info("🔍 语义检索模型下载中（首次约 1~2 分钟），当前为关键词检索；下载完成后自动升级。")
-    else:
-        st.sidebar.info("当前为“关键词检索”模式：语义模型未就绪（云端网络受限时自动降级），网页功能不受影响。")
+    try:
+        import light_retriever as _lr
+        _idx = _lr.index_stats()
+        st.sidebar.caption(f"📚 知识库检索：BM25 关键词模式（{_idx['files']} 个文件 / {_idx['chunks']} 个文本块，零内存开销）")
+    except Exception:
+        st.sidebar.caption("📚 知识库检索：BM25 关键词模式")
 else:
-    st.sidebar.success(f"✅ 语义检索已就绪（{_RAG_STATE.get('note', '')}）")
+    st.sidebar.caption(f"📚 知识库检索：语义模式（{_RAG_STATE.get('note', '')}）")
 
 
 def vector_search(query_text, top_k=3):
+    """
+    RAG 检索：
+    1) 若语义模型 + 向量库可用（本地开发/内存充裕环境）→ 语义检索；
+    2) 否则使用内置 BM25 关键词检索（零依赖、内存极低，云端默认走此路径）。
+    """
     # 每次查询前同步后台初始化结果（后台下载完成后自动启用语义检索）
     _sync_rag_state()
-    # 向量库不可用（如模型未下载成功）时，降级为关键词检索
-    if embedding_model is None or collection is None:
-        return get_rag_context(query_text, top_k=top_k)
+    if embedding_model is not None and collection is not None:
+        try:
+            query_embedding = embedding_model.encode(query_text).tolist()
+            result = collection.query(query_embeddings=[query_embedding], n_results=top_k)
+            if result["documents"] and result["documents"][0]:
+                return "\n".join(result["documents"][0])
+        except Exception:
+            pass
+    # BM25 轻量检索（默认路径）
     try:
-        query_embedding = embedding_model.encode(query_text).tolist()
-        result = collection.query(query_embeddings=[query_embedding], n_results=top_k)
-        if result["documents"] and result["documents"][0]:
-            return "\n".join(result["documents"][0])
-    except Exception:
-        pass
-    return "暂无相关知识底稿数据"
+        import light_retriever as lr
+        return lr.search_text(query_text, top_k=top_k)
+    except Exception as e:
+        print(f"[RAG] BM25 检索失败，回退关键词匹配: {e}")
+        return get_rag_context(query_text, top_k=top_k)
 
 # ============================
 # Financial Agent Tools (DCF + 杜邦 + 数据库查询)
@@ -1377,8 +1397,31 @@ def extract_report_data(raw_report):
             pass
     return clean_text, dynamic_data
 
-def chart_pdf_bytes(fig):
-    """把 Plotly 图导出为 PDF 字节；环境缺少 kaleido 时返回 None，不阻塞页面渲染。"""
+def chart_pdf_bytes(fig, chart_type=None, data=None):
+    """
+    把图表导出为 PDF 字节。
+    内存优化：默认用 matplotlib 直接生成 PDF（零额外进程）；
+    仅当显式设置 KALEIDO_ENABLE=1 时才走 Plotly→kaleido（会启 Chromium，数百 MB）。
+    """
+    # 1) 内存友好：matplotlib 直接渲染 PDF
+    if os.getenv("KALEIDO_ENABLE", "0") != "1":
+        if chart_type:
+            try:
+                import matplotlib.pyplot as plt
+                import report_export as _rex
+                png_fn = getattr(_rex, "render_chart_png", None)
+                if png_fn:
+                    # matplotlib 生图后转 PDF（比 kakelido 省内存、无子进程）
+                    png = png_fn(chart_type, data or {}, title="")
+                    if png:
+                        from PIL import Image
+                        img = Image.open(io.BytesIO(png)).convert("RGB")
+                        buf = io.BytesIO()
+                        img.save(buf, format="PDF", resolution=150)
+                        return buf.getvalue()
+            except Exception as _e:
+                print(f"[chart_pdf] matplotlib PDF 失败，尝试 kaleido: {_e}")
+    # 2) 显式启用或兜底：Plotly → kaleido
     try:
         buf = io.BytesIO()
         fig.write_image(file=buf, format="pdf")
@@ -2631,6 +2674,16 @@ with col_main:
             "content": clean_text,
             "data": dynamic_data
         })
+        # 内存优化：历史记录最多保留 5 条（每条含完整报告与图表数据，过多会占数百 MB）
+        if len(st.session_state['history']) > 5:
+            st.session_state['history'] = st.session_state['history'][:5]
+        # 内存优化：释放本轮大对象
+        try:
+            import gc
+            del news_items
+            gc.collect()
+        except Exception:
+            pass
         # 记录本次运行的使用数据（时长 / token / Agent 耗时）
         _tok_after = st.session_state.get("usage_stats", {})
         pf.record_usage(
@@ -2683,7 +2736,7 @@ with col_main:
                     render_plotly_chart(fig_comp, use_container_width=True, key="company_dupont_chart")
                     st.caption(f"📚 数据来源：公司财务指标（{data.get('company_name','')}）vs 行业聚合值（{data.get('market_as_of', '')}）；{data.get('data_note', '来源待核实')}")
 
-                    _comp_pdf = chart_pdf_bytes(fig_comp)
+                    _comp_pdf = chart_pdf_bytes(fig_comp, "dupont_compare", data)
                     if _comp_pdf is not None:
                         st.download_button(
                         label="📊 导出杜邦对标图为 PDF",
@@ -2699,7 +2752,7 @@ with col_main:
                     render_plotly_chart(fig_pie, use_container_width=True, key="industry_pie_chart")
                     st.caption(f"📚 数据来源：{data.get('data_note', '行业指标来源待核实')}；CR4={share_data['values'][0]}%")
 
-                    _pie_pdf = chart_pdf_bytes(fig_pie)
+                    _pie_pdf = chart_pdf_bytes(fig_pie, "market_share", data.get("market_share", {}))
                     if _pie_pdf is not None:
                         st.download_button(
                         label="📊 导出竞争格局图为 PDF",
@@ -2729,7 +2782,7 @@ with col_main:
                     render_plotly_chart(fig_radar, use_container_width=True, key="company_radar_chart")
                     st.caption(f"📚 数据来源：公司财务指标（{data.get('company_name','')}）与行业聚合值（{data.get('market_as_of', '')}）；{data.get('data_note', '来源待核实')}")
 
-                    _radar_pdf = chart_pdf_bytes(fig_radar)
+                    _radar_pdf = chart_pdf_bytes(fig_radar, "company_radar", data)
                     if _radar_pdf is not None:
                         st.download_button(
                         label="📈 导出能力对标雷达图为 PDF",
@@ -2748,7 +2801,7 @@ with col_main:
                     render_plotly_chart(fig_growth, use_container_width=True, key="industry_growth_chart")
                     st.caption(f"📚 数据来源：市场规模/增速为估算口径（公开区间）；{data.get('data_note', '行业指标来源待核实')}")
 
-                    _growth_pdf = chart_pdf_bytes(fig_growth)
+                    _growth_pdf = chart_pdf_bytes(fig_growth, "market_growth", data.get("market_growth", {}))
                     if _growth_pdf is not None:
                         st.download_button(label="📈 导出市场规模增速图为 PDF", data=_growth_pdf, file_name="market_growth_chart.pdf", mime="application/pdf", key="dl_growth")
 
@@ -2858,7 +2911,7 @@ with col_main:
                 render_plotly_chart(fig_trend, use_container_width=True, key="industry_trend_chart")
                 st.caption(f"📚 数据来源：{data.get('data_note', '行业指标来源待核实')}；历史期为趋势示意（授权数据源缺失）")
 
-                _trend_pdf = chart_pdf_bytes(fig_trend)
+                _trend_pdf = chart_pdf_bytes(fig_trend, "financial_trend", data.get("financial_trend", {}))
                 if _trend_pdf is not None:
                     st.download_button(
                     label="📉 导出财务趋势折线图为 PDF",
@@ -2885,7 +2938,7 @@ with col_main:
                 render_plotly_chart(fig_cap, use_container_width=True, key="capability_comparison_chart")
                 st.caption(f"📚 数据来源：{data.get('data_note', '行业指标来源待核实')}（报告期见数据截止标注）")
 
-                _cap_pdf = chart_pdf_bytes(fig_cap)
+                _cap_pdf = chart_pdf_bytes(fig_cap, "capability_compare", data.get("capability_comparison", {}))
                 if _cap_pdf is not None:
                     st.download_button(
                     label="📊 导出核心能力对比图为 PDF",
@@ -3271,7 +3324,7 @@ with col_main:
             _risk_quality = "默认口径/待核实" if "默认" in _risk_basis or "未匹配" in _risk_basis else "财务指标映射，需结合报告期核验"
             st.caption(f"📚 数据来源：{_risk_basis or '财务指标映射'}；数据质量：{_risk_quality}")
 
-            _risk_pdf = chart_pdf_bytes(fig_risk_radar)
+            _risk_pdf = chart_pdf_bytes(fig_risk_radar, "risk_radar", risk_data)
             if _risk_pdf is not None:
                 st.download_button(
                 label="🚩 导出风险雷达图为 PDF 矢量图",
