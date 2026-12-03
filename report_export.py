@@ -662,9 +662,19 @@ def render_chart_png(chart_type, data=None, is_company_mode=False, title="", sub
     return png
 
 
-# ---------- 高级导出：把 Plotly 图转 PNG（优先 kaleido，失败回退） ----------
+# ---------- 高级导出：把 Plotly 图转 PNG（内存优化：默认 matplotlib） ----------
+# 内存说明：kaleido 会启动 Chromium 子进程（数百 MB），在 Streamlit Community
+# 的 1GB 限制下极易触发内存超限。因此**默认禁用 kaleido**，统一用 matplotlib
+# 渲染（稳定、零额外进程）。若部署环境内存充裕，设置 KALEIDO_ENABLE=1 恢复。
+def _kaleido_enabled():
+    import os
+    return os.getenv("KALEIDO_ENABLE", "0") == "1"
+
+
 def fig_plotly_to_png(fig, width=900, height=560):
-    """优先 kaleido 渲染（云端 0.2.1 可用），失败返回 None。"""
+    """Plotly 图转 PNG：仅当显式启用 KALEIDO_ENABLE=1 时尝试，失败返回 None。"""
+    if not _kaleido_enabled():
+        return None
     try:
         return fig.to_image(format="png", width=width, height=height)
     except Exception:
@@ -672,7 +682,7 @@ def fig_plotly_to_png(fig, width=900, height=560):
 
 
 def chart_png_or_none(fig, chart_type, data=None, fallback_title=""):
-    """统一入口：kaleido → matplotlib 兜底，保证永远有图。"""
+    """统一入口：默认 matplotlib 渲染，保证永远有图且内存可控。"""
     png = fig_plotly_to_png(fig)
     if png:
         return png
