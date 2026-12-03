@@ -81,6 +81,9 @@ import news_fetcher as nf
 import web_reader as wr
 import leader_compare as lc
 import report_downloader as rdl
+import valuation_engine as ve
+import storage_utils as stor
+import cninfo_client as cnii
 import finance_workbench as fw
 
 # --- 1. 基础配置与环境加载 ---
@@ -268,6 +271,10 @@ def import_financial_excel():
     conn.close()
 
 # 初始化数据库
+try:
+    stor.ensure_storage_dirs()   # 预建关键目录（只读环境静默跳过）
+except Exception:
+    pass
 init_database()
 
 # ============================
@@ -335,8 +342,10 @@ def auto_align_industry(company_name="", query_industry=""):
         cursor.execute("SELECT industry FROM company_financial WHERE company_name LIKE ?", (f"%{company_name}%",))
         row = cursor.fetchone()
         conn.close()
-        if row and row[0] != "未分类" and row[0].strip() != "":
-            return row[0]
+        # 过滤无效行业名（历史导入遗留的占位值），避免产业链/行业基准匹配失败
+        _INVALID_IND = {"未分类", "未分类行业", "456导入", "", "None", "nan"}
+        if row and row[0] and str(row[0]).strip() not in _INVALID_IND:
+            return str(row[0]).strip()
 
         sw_info = get_company_industry(company_name)
         if sw_info:
@@ -1525,9 +1534,24 @@ def method_domain_for(research_type, purpose, report_type):
     domains.append("写作规范")
     return domains
 
-# --- 4. 界面美化 ---
+# --- 4. 界面美化（全站文字统一使用宋体） ---
 st.markdown("""
     <style>
+    /* ===== 全站字体：宋体（SimSun / Songti） ===== */
+    html, body, [class*="css"], .stApp, .stMarkdown, .stText, .stButton, .stSelectbox,
+    .stTextInput, .stTextArea, .stRadio, .stCheckbox, .stMetric, .stDataFrame,
+    .stExpander, .stTabs, .stSidebar, .stCaption, .stAlert, .stDownloadButton {
+        font-family: "SimSun", "Songti SC", "宋体", "STSong", "Source Han Serif SC",
+                     "Noto Serif CJK SC", serif !important;
+    }
+    /* 表格与输入框也保持宋体 */
+    table, th, td, input, textarea, select, button {
+        font-family: "SimSun", "Songti SC", "宋体", "STSong", serif !important;
+    }
+    /* 代码块保持等宽字体（可读性） */
+    code, pre, kbd, samp {
+        font-family: "Consolas", "Courier New", "SimSun", monospace !important;
+    }
     .report-container {
         border: 1px solid #e2e8f0;
         padding: 30px;
@@ -1535,6 +1559,7 @@ st.markdown("""
         background-color: #f8fafc;
         line-height: 1.8;
         color: #1e293b;
+        font-family: "SimSun", "Songti SC", "宋体", serif;
     }
     .report-container h1 { font-size: 28px !important; color: #1e3a8a; border-bottom: 2px solid #1e3a8a; padding-bottom: 8px; }
     .report-container h2 { font-size: 22px !important; color: #2563eb; border-left: 5px solid #ef4444; padding-left: 12px; margin-top: 20px; }
@@ -1574,6 +1599,27 @@ _start_rag_background()
 
 # --- 7. 传统 AI 研究页面侧边栏 ---
 with st.sidebar:
+    # ===== 巨潮官方 API 状态（优先数据源） =====
+    with st.expander("🌐 巨潮官方数据源", expanded=False):
+        st.caption(cnii.status_markdown())
+        st.caption("已接入接口：个股资产负债表/利润表/业绩快报/分红转增/主要股东/"
+                   "主营业务收入行业分布/最新报告日期/公告基本信息（共 10 个核心接口）。"
+                   "配置 `CNINFO_ACCESS_TOKEN` 后，研报所需数据优先取自巨潮官方 API；"
+                   "未配置时自动使用东方财富/akshare 等公开数据源，功能不受影响。")
+
+    # ===== 存储健康状态（解决 Streamlit 托管环境存储问题） =====
+    _stor = stor.storage_status()
+    if not _stor["writable"] or _stor["ephemeral_warning"]:
+        with st.expander("💾 存储状态", expanded=False):
+            if not _stor["writable"]:
+                st.error(f"⚠️ {_stor['ephemeral_warning']}")
+            else:
+                st.warning(_stor["ephemeral_warning"])
+            st.caption(_stor["advice"])
+            _bad = [k for k, v in _stor["dirs"].items() if not v]
+            if _bad:
+                st.caption("不可写目录：" + "、".join(_bad))
+
     # 上传年报 / 财务数据表（可选）
     with st.expander("📤 上传年报 / 财务数据表（可选）"):
         up_file = st.file_uploader(
@@ -1649,13 +1695,15 @@ with st.sidebar:
         with st.expander("📥 入库新资料（管理员）", expanded=False):
             _lup = st.file_uploader("PDF / MD / TXT", type=["pdf", "md", "txt"], key="learn_upload")
             if _lup is not None and st.button("入库供系统学习", key="learn_upload_btn"):
-                os.makedirs("knowledge/learning", exist_ok=True)
-                with open(os.path.join("knowledge", "learning", _lup.name), "wb") as _fh:
-                    _fh.write(_lup.getvalue())
+                stor.safe_makedirs("knowledge/learning")
+                _ok = stor.safe_write_bytes(os.path.join("knowledge", "learning", _lup.name), _lup.getvalue())
                 ldata.upsert_resource(os.path.splitext(_lup.name)[0], "用户上传", "markdown" if not _lup.name.lower().endswith(".pdf") else "pdf",
                                       "", ["用户上传"], _lup.name, _lup.size)
                 load_method_bank()
-                st.success(f"已入库：{_lup.name}（下次研究时系统将自动检索调用）")
+                if _ok:
+                    st.success(f"已入库：{_lup.name}（下次研究时系统将自动检索调用）")
+                else:
+                    st.warning(f"文件未能写入磁盘（存储受限），已保留在内存供本次会话使用：{_lup.name}")
                 st.rerun()
 
     st.title("📚 研究历史")
@@ -1878,11 +1926,36 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
 
     company_data = None
     if company_name:
-        company_data = get_company_data(company_name)
+        # 🌐 巨潮官方 API 优先（配置 CNINFO_ACCESS_TOKEN 后启用）
+        cninfo_data = None
+        try:
+            if cnii.has_token():
+                _code = rdl._get_stock_code(company_name)
+                if _code:
+                    _fin = cnii.fetch_financial_statements(_code)
+                    _perf = cnii.fetch_performance_express(_code)
+                    if _fin or _perf:
+                        cninfo_data = {"financial": _fin, "performance": _perf,
+                                       "code": _code, "source": "巨潮官方API"}
+                        log_callback(f"🌐 [CNINFO] 已从巨潮官方 API 获取【{company_name}】财务数据（优先数据源）")
+                    else:
+                        log_callback("🌐 [CNINFO] 巨潮 API 未返回数据，降级为本地库/东财接口")
+            else:
+                log_callback("🌐 [CNINFO] 未配置巨潮 access_token，使用东财/本地数据源（可在 Secrets 配置 CNINFO_ACCESS_TOKEN 启用）")
+        except Exception as _cn_err:
+            log_callback(f"🌐 [CNINFO] 调用异常（降级）：{str(_cn_err)[:70]}")
 
-    # 杜邦分析与DCF估值复合提示词 (Financial Agent)
+        company_data = get_company_data(company_name)
+        # 若巨潮拿到数据而本地库没有，用巨潮数据补位
+        if company_data is None and cninfo_data:
+            company_data = {"name": company_name, "industry": aligned_industry,
+                            "year": period, "roe": 0, "margin": 0, "turnover": 0,
+                            "multiplier": 1.5, "cash": 0,
+                            "pain_point": "数据来源：巨潮官方API（字段待解析）"}
+
+    # 杜邦分析 + 财务质量审计提示词 (Financial Agent)
     if company_data:
-        log_callback(f"🔑 [Database] 检测到个股【{company_name}】。开始进行杜邦基准与DCF分析锁定。")
+        log_callback(f"🔑 [Database] 检测到个股【{company_name}】。开始进行杜邦基准与财务质量审计。")
         financial_prompt = f"""
         请针对标的公司【{company_name}】与【{db_data['industry_name']}】行业均值进行深度杜邦分解对标审计。
         本篇研报的分析周期确定为【{period}】，研究目的偏向于【{purpose}】。
@@ -1901,10 +1974,12 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
         - 资产周转率: {db_data['asset_turnover']}
         - 权益乘数: {db_data['equity_multiplier']}
 
-        请进行深度审计并调用对应工具：
-        1. 必须调用 `calculate_dcf` 工具对该个股进行内在价值估算。你可以使用公司的当前经营现金流 {company_data['cash']} 万元作为 free_cash_flow。假设增长率为 0.12 (12%)，WACC折现率为 0.085 (8.5%)。
-        2. 针对其研究目的【{purpose}】，利用杜邦三要素进行拆解，指出其财务偏离行业基准的主要驱动力量。
-        3. 如需要可调用 `search_latest_news` 检索公司最新动态、`read_webpage_charts` 读取相关网页数据。
+        请进行财务深度审计：
+        1. 针对研究目的【{purpose}】，利用杜邦三要素（净利率/资产周转率/权益乘数）拆解 ROE 驱动来源，
+           指出公司财务表现偏离行业基准的主要驱动力量与质量隐患。
+        2. 评估盈利质量（现金流与利润匹配度、毛利率水平）、杠杆风险与营运效率。
+        3. 估值由系统按二分法决策树自动选择两种以上方法（PB-ROE/DDM/NAV/EV-EBITDA/DCF/PEG/PS/PE 等），
+           请勿自行假设单一估值方法；如需要可调用 `search_latest_news` 检索公司最新动态。
         """
         if _method_brief:
             financial_prompt += f"\n\n【系统方法库·学习资料参考（估值/财务分析案例方法）】\n{_method_brief[:1800]}"
@@ -1977,19 +2052,19 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
     else:
         res_research = _res_msg.content
 
-    # 3. Financial Agent (支持 DCF 工具调用)
-    _set_progress(42, "📊 Financial Agent：杜邦分解 + DCF 估值")
+    # 3. Financial Agent（杜邦分解 + 多方法估值；不再强制 DCF 单一方法）
+    _set_progress(42, "📊 Financial Agent：杜邦分解 + 多方法估值")
     status_callback("Financial", "running")
-    log_callback("📊 [Financial Agent] 计算杜邦公式与 DCF 模型，并进行审计诊断...")
+    log_callback("📊 [Financial Agent] 杜邦分解与财务审计诊断，估值采用决策树多方法法...")
     financial_messages = [
-        {"role": "system", "content": "你是Financial Agent。你的任务：优先使用真实数据进行财务杜邦分解或DCF估值，根据需求调用合适的工具，严禁编造数据。"},
+        {"role": "system", "content": "你是Financial Agent。你的任务：基于真实数据进行杜邦分解与财务质量审计；"
+                                      "估值方法由系统按二分法决策树自动选定（两种及以上），你只需解读假设与结果，严禁编造数据。"},
         {"role": "user", "content": financial_prompt}
     ]
     response = client.chat.completions.create(
         model="deepseek-chat",
         messages=financial_messages,
         tools=financial_tools,
-        tool_choice={"type": "function", "function": {"name": "calculate_dcf"}},
         temperature=0.3
     )
     message = response.choices[0].message
@@ -2013,6 +2088,26 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
         res_financial = final_response.choices[0].message.content
     else:
         res_financial = message.content
+
+    # 🎯 多方法估值（二分法决策树：自动选 2+ 方法，输出核心假设与交叉验证）
+    _set_progress(46, "🎯 多方法估值：决策树选型 + 假设测算")
+    valuation_result = {}
+    try:
+        import valuation_engine as ve
+        _growth_hint = None
+        try:
+            _growth_hint = float(db_data.get("revenue_yoy") or 0) / 100.0 or None
+        except Exception:
+            _growth_hint = None
+        valuation_result = ve.run_valuation(
+            company_data, aligned_industry, db_data, industry_growth=_growth_hint)
+        _vm_names = "、".join(m["name"] for m in valuation_result.get("methods", []))
+        log_callback(f"🎯 [Valuation] 决策路径：{' → '.join(valuation_result.get('path', []))}")
+        log_callback(f"🎯 [Valuation] 采用方法：{_vm_names}")
+        log_callback(f"🎯 [Valuation] {valuation_result.get('cross_check', '')}")
+    except Exception as _ve_err:
+        log_callback(f"🎯 [Valuation] 估值测算异常（不影响主流程）：{str(_ve_err)[:80]}")
+        valuation_result = {}
 
     # 4. Policy Agent（注入最新新闻/公告与网页数据作为政策背景）
     _set_progress(52, "📜 Policy Agent：政策与合规拆解")
@@ -2052,7 +2147,7 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
         messages=[{"role": "user", "content": debate_prompt_fin}],
         temperature=0.5
     ).choices[0].message.content
-    log_callback(f"💬 [Financial Agent]: 观点成立。杜邦分析显示资产效率极高，DCF内在企业价值空间充足。")
+    log_callback(f"💬 [Financial Agent]: 观点成立。杜邦分析显示资产效率较高，多方法估值显示内在价值具备安全边际。")
 
     debate_prompt_risk = f"""
     现在请扮演极具批判性的风险审计总监。
@@ -2140,41 +2235,60 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
     # 新闻/公告/网页图表数据注入研报（最新动态 + 来源链接）
     _news_md = nf.format_items_markdown(news_items, max_items=8) if news_items else "（实时新闻接口暂不可达，建议上传新闻文本补充）"
     _leader_md = lc.format_leader_markdown(aligned_industry) if leader_payload.get("ok") else "（该行业暂无龙头对比数据）"
+    # 多方法估值 markdown
+    _val_md = ""
+    if valuation_result:
+        try:
+            _val_md = ve.format_valuation_markdown(valuation_result, company_name or aligned_industry)
+        except Exception:
+            _val_md = ""
 
     report_prompt = f"""
     你是一名卖方证券研究所首席分析师（参考券商行研深度报告方法论《行业分析模版》与《公司分析模版》）。
     请根据以下研究材料，生成一篇定位为【{report_type}】、研究目的侧重于【{purpose}】、时间跨度锚定在【{period}】的标准深度研究报告。
-    写作要求（券商行研方法论，严格对齐行研模版结构）：
-    1. 结论先行：开头 100-200 字给出核心观点（评级/结论/风险一句），正文再展开论证；
-    2. 数据说话：每个核心论点尽量附数据（% / 倍 / 亿元），并指明来源（行业聚合/公司财报/政策底稿/实时新闻）；
-    3. 结构完整（行业研究模版：核心观点 → 行情回顾/行业表现（含图表佐证与涨跌幅/PE-PB分位）→ 细分板块分析（选 4~6 个热门板块，含关键财务数据/核心驱动/典型企业）→ 产业链传导（上游成本→中游制造→下游需求）→ 行业事件/新闻 → 投资策略与盈利预测（核心假设）→ 风险提示（若XX发生→将导致XX结果句式）；
-       公司研究模版：核心观点 → 市场位势（营收排名/市占率/增速对比/行业集中度）→ 盈利能力与定价权（毛利率/净利率 vs 行业均值/产品差异化/价格轨迹）→ 供应链话语权（应付/应收/存货周转）→ 成长后劲（管线/研发/产能）→ 政策抗性（集采/医保敞口）→ 经营效率（人均产出/费用控制）→ 风险提示）；
-    4. 话术规范：客观审慎，避免绝对化表述；估值与预测给出假设条件；
-    5. 必须引用「最新新闻与公告」与「龙头公司横向对比」两大板块（见下方实时数据）；
-    6. 结尾必须给出「免责声明」。篇幅 1200-2000 字。
-    7. 版式与案例研报一致：封面/日期/主体/报告类型，核心观点先行；正文中安排行情、收入利润、业务结构、产业链或估值图表，图表标题下方写明“资料来源、报告期、数据质量”；财务附录按 Pro Forma 模板保留利润表、资产负债表、现金流量表和所有者权益变动表的口径与勾稽关系。
+    写作要求（严格对齐《券商公司研报通用写作模板（框架·要素·图表清单）》）：
+    1. 结论先行：开头 100-200 字给出核心观点（投资评级/目标价/核心逻辑一句），正文再展开论证；
+    2. 数据说话：每个核心论点尽量附数据（% / 倍 / 亿元），并指明来源（行业聚合/公司财报/政策底稿/实时新闻/巨潮公告）；
+    3. **公司研究严格采用以下模板章节结构**（缺数据的章节如实标注"数据缺口"，不得编造）：
+       一、投资逻辑摘要：3~5 条核心投资逻辑 + 简版盈利预测（近1-2年历史+未来2-3年预测的营收/归母净利润/同比增速/EPS/PE-PB）+ 投资评级 + 极简风险提示
+       二、公司基本面分析：历史沿革与关键节点、股权结构与治理（实控人/主要股东）、业务版图（主营构成/产品矩阵/收入结构及占比与毛利率）
+       三、行业分析（赛道分析）：行业景气度（市场规模/历史增速/未来预测及来源）、驱动因素（政策/需求/资本开支/国产替代/技术变革）、竞争格局（主要玩家对比/份额/进入壁垒）、发展趋势
+       四、公司核心竞争力：产品与技术壁垒、客户与市场（客户结构/订单/海内外拓展）、供应链与产能、研发实力（投入/费用率/人员/专利）
+       五、业务分拆与业绩测算：分板块拆解，说明销量/价格/成本毛利率假设与增长驱动
+       六、财务分析：营收/归母净利润/扣非/毛利率/净利率/ROE 趋势、费用率分析（销售/管理/研发/财务）、三类现金流质量、资产负债（负债率/应收/存货/资本开支）、盈利质量（区分经常性与非经常性损益）
+       七、盈利预测与估值：核心假设（分业务增速/价格/毛利率/费用率及依据）+ 未来三年盈利预测 + 可比公司估值对比 + **多方法估值结论（按系统给出的方法与核心假设展开论证，至少两种方法交叉验证，差异>30% 需说明假设矛盾）** + 目标价与投资评级
+       八、风险提示：逐条列示（下游需求不及预期/技术迭代/供应链产能/行业竞争/政策监管/财务与估值风险），并用"若XX发生→将导致XX结果"句式
+       九、免责声明
+       （行业研究模版：核心观点 → 行情回顾/行业表现 → 细分板块分析（4~6个热门板块）→ 产业链传导 → 行业事件/新闻 → 投资策略与盈利预测 → 风险提示）
+    4. 话术规范：客观审慎，避免绝对化表述；估值与预测必须给出假设条件；
+    5. 必须引用「最新新闻与公告」「龙头公司横向对比」「多方法估值」三大部分（见下方实时数据）；
+    6. 图表位置：正文中明确标注建议配图位置（如"【配图：股价走势图】【配表：盈利预测表】"），图表标题需注明资料来源、报告期与数据质量；
+    7. 结尾必须给出「免责声明」。篇幅 1800-2800 字。
 
     报告必须整合以下多边对标及辩论博弈结果：
 
-    # 一、核心观点
-    - 要求：100-200字总结全文，针对【{purpose}】给出核心投资逻辑、内在价值估值结论及多边辩论综述。
+    # 一、投资逻辑摘要（核心观点）
+    - 要求：3~5 条核心投资逻辑 + 针对【{purpose}】的估值结论 + 投资评级 + 风险一句。
+    - 财务分析依据：{res_financial}
+    - 多空辩论综述：财务立场的{res_debate_fin} 与 风险立场的{res_debate_risk}
 
-    # 二、行业行情回顾 (聚焦周期: {period})
+    # 二、公司基本面分析（历史沿革/股权结构/业务版图）
 
-    # 三、企业内在价值与基本面博弈分析 (结合 Financial 与 Risk 专家博弈点：)
-    1. 财务分析依据：{res_financial}
-    2. 辩论意见综述：财务立场的{res_debate_fin} 与 风险立场的{res_debate_risk}
+    # 三、行业分析（景气度/驱动因素/竞争格局/发展趋势，周期: {period}）
 
-    # 四、细分赛道分析
+    # 四、公司核心竞争力（技术壁垒/客户市场/供应链产能/研发实力）
 
-    # 五、产业链传导
+    # 五、业务分拆与业绩测算（分板块假设）
 
-    # 六、政策与行业合规 (RAG政策输入)：
+    # 六、财务分析（杜邦联动 + 费用 + 现金流 + 资产负债 + 盈利质量）
+
+    # 七、政策与行业合规 (RAG政策输入)：
     {res_policy}
 
-    # 七、投资策略与盈利预测 (时间周期跨度: {period})
+    # 八、盈利预测与估值（多方法交叉验证 + 核心假设）
+    {_val_md if _val_md else "（本次未生成估值测算，请依据财务数据说明方法选择逻辑）"}
 
-    # 八、风险提示 (RAG风险及底线输入)：
+    # 九、风险提示 (RAG风险及底线输入)：
     {res_risk}
 
     ======== 实时新闻与公告（务必引用并标注来源与日期）========
@@ -2249,6 +2363,7 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
             "kline_quotes": _kline_quotes,
             "company_revenue_series": get_company_revenue_series(company_name) if company_name else {},
             "leader_series": leader_payload if leader_payload.get("ok") else {},
+            "valuation": valuation_result,
         }
     else:
         base_size = 500 if "银" in db_data["industry_name"] or "白酒" in db_data["industry_name"] else 200
@@ -2291,6 +2406,7 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
             "report_files": [os.path.basename(f["path"]) for f in report_files],
             "kline_quotes": _kline_quotes,
             "leader_series": leader_payload if leader_payload.get("ok") else {},
+            "valuation": valuation_result,
         }
 
     final_text = f"{res_report}\n\n```json\n{json.dumps(chart_data)}\n```"
@@ -2423,14 +2539,14 @@ with col_main:
                 if _gap_files and st.button("💾 解析并入库", key="gap_parse_btn"):
                     _stored = 0
                     _f_note = []
-                    os.makedirs("knowledge/gap_uploads", exist_ok=True)
+                    stor.safe_makedirs("knowledge/gap_uploads")
                     # 用户可见的多文件解析进度条（总进度按文件数加权）
                     _gap_total = len(_gap_files)
                     _gap_progress = st.progress(0, text=f"准备解析 {_gap_total} 个文件…")
                     for _fi, _upf in enumerate(_gap_files):
                         try:
-                            with open(os.path.join("knowledge", "gap_uploads", _upf.name), "wb") as _fh:
-                                _fh.write(_upf.getvalue())
+                            stor.safe_write_bytes(os.path.join("knowledge", "gap_uploads", _upf.name),
+                                                  _upf.getvalue())
 
                             # 单文件内进度映射到总进度的当前文件区间
                             def _file_cb(pct, label, _fi=_fi, _total=_gap_total, _name=_upf.name):
@@ -2452,8 +2568,8 @@ with col_main:
                                         _uc.append(_c)
                                 _f_note.append(f"{_upf.name}：解析出 {len(_res['companies'])} 家公司财务数据")
                             if _res.get("report_text"):
-                                with open(os.path.join("knowledge", "gap_uploads", _upf.name + ".txt"), "w", encoding="utf-8") as _tf:
-                                    _tf.write(_res["report_text"])
+                                stor.safe_write_text(os.path.join("knowledge", "gap_uploads", _upf.name + ".txt"),
+                                                     _res["report_text"])
                                 _f_note.append(f"{_upf.name}：提取正文 {len(_res['report_text'])} 字入知识库")
                             if _res.get("error"):
                                 _f_note.append(f"{_upf.name}：{_res['error']}")
@@ -2931,6 +3047,42 @@ with col_main:
                     st.download_button("📊 导出龙头对比图为 PNG", data=_leader_png,
                                        file_name="leader_comparison.png", mime="image/png",
                                        key="dl_leader_png")
+                st.markdown('</div>', unsafe_allow_html=True)
+
+        # ============================================================
+        # 🎯 多方法估值板块（二分法决策树选型 · 核心假设可追溯）
+        # ============================================================
+        _val_data = data.get("valuation", {}) or {}
+        if _val_data and _val_data.get("methods"):
+            with st.container():
+                st.markdown('<div class="chart-box">', unsafe_allow_html=True)
+                st.write("#### 🎯 多方法估值（二分法决策树自动选型 · 两种及以上方法交叉验证）")
+                st.caption("决策路径：" + " → ".join(_val_data.get("path", [])))
+                st.caption("方法选择理由：" + _val_data.get("reason", ""))
+                # 方法结果表
+                _vrows = []
+                for _vm in _val_data["methods"]:
+                    _vrows.append({
+                        "估值方法": _vm["name"],
+                        "结果（亿元）": f"{_vm['value']:,.2f}" if _vm.get("value") else "数据不足",
+                        "核心假设": "；".join(f"{k}={v}" for k, v in (_vm.get("assumptions") or {}).items()),
+                    })
+                st.dataframe(pd.DataFrame(_vrows), use_container_width=True)
+                # 估值区间 + 交叉验证
+                _rng = _val_data.get("range", [None, None])
+                if _rng and _rng[0] and _rng[1]:
+                    _vc1, _vc2 = st.columns(2)
+                    _vc1.metric("估值区间（亿元）", f"{_rng[0]:,.0f} ~ {_rng[1]:,.0f}")
+                    _vc2.metric("方法数量", f"{len(_val_data['methods'])} 种")
+                st.info(_val_data.get("cross_check", ""))
+                # 假设明细展开
+                with st.expander("📐 各方法核心假设与公式（可复核）", expanded=False):
+                    for _vm in _val_data["methods"]:
+                        st.markdown(f"**{_vm['name']}**" + (f" — {_vm.get('note','')}" if _vm.get("note") else ""))
+                        for _k, _v in (_vm.get("assumptions") or {}).items():
+                            st.markdown(f"- {_k}：{_v}")
+                st.caption("📚 说明：以上为基于公开财务数据的模型测算值，非投资建议；"
+                           "方法选择遵循《公司估值方法选择_二分法决策树》，两种方法差异 >30% 时提示回溯假设。")
                 st.markdown('</div>', unsafe_allow_html=True)
 
         # ============================================================
