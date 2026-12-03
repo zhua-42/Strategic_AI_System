@@ -1,36 +1,31 @@
 # -*- coding: utf-8 -*-
 """
-巨潮资讯官方 API 客户端（CNINFO Data Service Client）
-=====================================================
-数据源：https://webapi.cninfo.com.cn（深证信数据服务平台·官方）
-接口文档：本地 `巨潮资讯API文档/`（2469 个接口，2081 唯一）
+巨潮资讯 / 深证信 官方 API 客户端（CNINFO Data Service Client）
+================================================================
+数据源：https://webapi.cninfo.com.cn（深证信数据服务平台·深交所旗下官方）
+接口文档：本地 `巨潮资讯API文档/`（2469 个接口）
 
-**优先策略**：研报需要的数据先走巨潮官方 API；未配置 token 或调用失败时，
-自动降级到现有免费源（akshare 东方财富 / 东财公告 / 新浪等），绝不断链。
+**优先策略**：研报需要的数据先走巨潮官方 API；未配置 token、无权限或失败时，
+自动降级到既有免费源（akshare 东财 / 东财公告 / 本地库），绝不断链。
 
-配置方式（任选其一）：
-  1) 环境变量  CNINFO_ACCESS_TOKEN=xxx
-  2) Streamlit Secrets  CNINFO_ACCESS_TOKEN = "xxx"
-  3) 代码调用  set_token("xxx")
+访问凭证（access_token）配置顺序：
+  1) 环境变量          CNINFO_ACCESS_TOKEN
+  2) Streamlit Secrets CNINFO_ACCESS_TOKEN
+  3) 本地配置文件      data/cninfo_config.json
 
-注意：官方 API 需在平台申请账号与 access_token（`?access_token=xxx` +
-请求头 `Accept-EncKey`）。本模块只做调用封装，不含任何密钥。
-
-已接入的研报核心接口：
-  p_stock2300  个股报告期资产负债表
-  p_stock2301  个股报告期利润表
-  p_stock2328  业绩快报
-  p_stock2201  分红转增信息
-  p_stock2217  主要股东持股变化
-  p_stock2336  主营业务收入行业分布
-  p_stock2399  沪深股票最新财务报告日期
-  p_info3015   公告基本信息
-  p_info3005   公告分类信息
-  p_ods3302    公司主要行业收入数据
+已实测可用的免费接口（含字段映射）：
+  ✅ performance_express (p_stock2328) 业绩快报
+       净利润 F003N / 总资产 F004N / 股东权益 F005N / EPS F006N /
+       每股净资产 F007N / ROE F008N / ROE加权 F009N
+  ✅ notice_basic (p_info3015) 公告基本信息 **含 PDF 直链 F003V**
+       标题 F002V / 日期 F001D / PDF链接 F003V / 类型 F004V / 板块 F010V
+  ✅ dividend (p_stock2201) 分红转增（F010N派息/F012N送股/F044V分红类型）
+  ✅ biz_income_dist (p_stock2336) 主营业务收入行业分布
+  ✅ latest_report_date (p_stock2399) 最新财务报告日期
+  🔒 VIP：个股利润表 p_stock2301 / 资产负债表 p_stock2300 / 公司概况 p_stock2110
 """
 import os
 import json
-import time
 
 import requests
 
@@ -42,164 +37,304 @@ UA = {
     "Referer": "http://webapi.cninfo.com.cn/",
 }
 
-# 研报核心接口注册表：key -> (路径, 中文名, 关键参数说明)
+_APP_ROOT = os.path.dirname(os.path.abspath(__file__))
+_LOCAL_CONF = os.path.join(_APP_ROOT, "data", "cninfo_config.json")
+
 ENDPOINTS = {
-    "balance_sheet": ("/stock/p_stock2300", "个股报告期资产负债表", "scode, sdate"),
-    "income_statement": ("/stock/p_stock2301", "个股报告期利润表", "scode, sdate"),
-    "performance_express": ("/stock/p_stock2328", "业绩快报", "scode"),
-    "dividend": ("/stock/p_stock2201", "分红转增信息", "scode"),
-    "main_holders": ("/stock/p_stock2217", "主要股东持股变化", "scode"),
-    "biz_income_dist": ("/stock/p_stock2336", "主营业务收入行业分布", "scode"),
-    "latest_report_date": ("/stock/p_stock2399", "最新财务报告日期", "scode"),
-    "notice_basic": ("/info/p_info3015", "公告基本信息", "scode"),
-    "notice_category": ("/info/p_info3005", "公告分类信息", ""),
-    "industry_income": ("/ods/p_ods3302", "公司主要行业收入数据", "scode"),
+    "performance_express": ("/stock/p_stock2328", "业绩快报", "free"),
+    "dividend": ("/stock/p_stock2201", "分红转增信息", "free"),
+    "biz_income_dist": ("/stock/p_stock2336", "主营业务收入行业分布", "free"),
+    "latest_report_date": ("/stock/p_stock2399", "最新财务报告日期", "free"),
+    "notice_basic": ("/info/p_info3015", "公告基本信息", "free"),
+    "notice_category": ("/info/p_info3005", "公告分类信息", "free"),
+    "income_statement": ("/stock/p_stock2301", "个股报告期利润表", "vip"),
+    "balance_sheet": ("/stock/p_stock2300", "个股报告期资产负债表", "vip"),
+    "company_profile": ("/stock/p_stock2110", "公司概况", "vip"),
 }
 
-_TOKEN_CACHE = {"token": None, "ts": 0, "ok": None}
-_STATUS_CACHE = {"ts": 0, "available": None, "note": ""}
+# 业绩快报字段映射（已用平安银行 2018 年报数据校验）
+PERF_FIELDS = {
+    "F003N": "净利润(元)",
+    "F004N": "总资产(元)",
+    "F005N": "股东权益(元)",
+    "F006N": "每股收益(元)",
+    "F007N": "每股净资产(元)",
+    "F008N": "净资产收益率(%)",
+    "F009N": "净资产收益率-加权(%)",
+}
+# 公告字段映射
+NOTICE_FIELDS = {
+    "F002V": "公告标题",
+    "F001D": "公告日期",
+    "F003V": "PDF链接",
+    "F004V": "文件类型",
+    "F010V": "所属板块",
+    "F008V": "股份类别",
+}
+# 分红字段映射
+DIV_FIELDS = {
+    "F001D": "分红报告期",
+    "F010N": "派息比例(元/10股)",
+    "F012N": "送股比例",
+    "F044V": "分红类型",
+    "F036V": "方案状态",
+}
+# 主营构成字段（候选，字段名随接口返回而定）
+BIZ_FIELDS = {
+    "F002V": "业务内容",
+    "F003N": "主营业务收入",
+    "F004N": "主营业务成本",
+    "F005N": "主营业务毛利",
+    "F006N": "毛利率(%)",
+    "F007N": "占主营收入比重(%)",
+    "F008D": "截止日期",
+}
+
+_STATUS = {"checked": False, "token": "", "free_ok": [], "vip_blocked": [], "note": ""}
 
 
+# ---------------------------------------------------------------- 凭证
 def _read_token():
-    """读取 access_token：环境变量 → Streamlit Secrets → 已设置值。"""
-    tok = os.environ.get("CNINFO_ACCESS_TOKEN") or ""
+    tok = (os.environ.get("CNINFO_ACCESS_TOKEN") or "").strip()
     if tok:
-        return tok.strip()
+        return tok
     try:
         import streamlit as st
         if "CNINFO_ACCESS_TOKEN" in st.secrets:
             return str(st.secrets["CNINFO_ACCESS_TOKEN"]).strip()
     except Exception:
         pass
-    return (_TOKEN_CACHE.get("token") or "").strip()
-
-
-def set_token(token):
-    """手动设置 access_token（也写入环境变量供本次进程使用）。"""
-    _TOKEN_CACHE["token"] = (token or "").strip()
-    _TOKEN_CACHE["ts"] = time.time()
-    _TOKEN_CACHE["ok"] = None
-    if token:
-        os.environ["CNINFO_ACCESS_TOKEN"] = token.strip()
+    try:
+        if os.path.exists(_LOCAL_CONF):
+            with open(_LOCAL_CONF, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            tok = str(cfg.get("access_token") or "").strip()
+            if tok:
+                return tok
+    except Exception:
+        pass
+    return ""
 
 
 def has_token():
     return bool(_read_token())
 
 
-def available(force=False):
-    """
-    检测巨潮 API 是否可用（有 token + 网络可达）。
-    返回 (bool, note)。结果缓存 10 分钟。
-    """
-    if not force and _STATUS_CACHE["available"] is not None and time.time() - _STATUS_CACHE["ts"] < 600:
-        return _STATUS_CACHE["available"], _STATUS_CACHE["note"]
-    tok = _read_token()
-    if not tok:
-        _STATUS_CACHE.update({"ts": time.time(), "available": False,
-                              "note": "未配置 CNINFO_ACCESS_TOKEN（可在 Streamlit Secrets 或环境变量配置后启用巨潮官方数据优先）"})
-        return False, _STATUS_CACHE["note"]
-    try:
-        r = requests.get(f"{BASE}/stock/p_stock2399",
-                         params={"access_token": tok, "scode": "600519"},
-                         headers={**UA, "Accept-EncKey": token_hint(tok)},
-                         timeout=15)
-        ok = r.status_code == 200 and "records" in r.text
-        note = ("巨潮官方 API 可用" if ok
-                else f"巨潮 API 返回 {r.status_code}：{r.text[:80]}")
-    except Exception as e:
-        ok, note = False, f"巨潮 API 不可达：{type(e).__name__}"
-    _STATUS_CACHE.update({"ts": time.time(), "available": ok, "note": note})
-    return ok, note
+def set_token(token):
+    if token:
+        os.environ["CNINFO_ACCESS_TOKEN"] = str(token).strip()
 
 
-def token_hint(tok):
-    """Accept-EncKey 头（官方要求；部分接口可不传）。"""
-    try:
-        import hashlib
-        return hashlib.md5(str(tok).encode()).hexdigest()
-    except Exception:
-        return ""
-
-
-def call(endpoint_key, params=None, timeout=20):
-    """
-    调用巨潮接口。成功返回 list[dict]（records）；失败/无 token 返回 None。
-    调用结果不抛异常，便于上层降级。
-    """
+# ---------------------------------------------------------------- 调用
+def call(endpoint_key, params=None, timeout=25, retries=2):
+    """成功返回 list[dict]；无 token/无权限/失败返回 None（不抛异常，带重试）。"""
     if endpoint_key not in ENDPOINTS:
-        print(f"[cninfo] 未知接口: {endpoint_key}")
         return None
     tok = _read_token()
     if not tok:
         return None
-    path, name, _ = ENDPOINTS[endpoint_key]
+    path, name, level = ENDPOINTS[endpoint_key]
     p = {"access_token": tok}
     if params:
         p.update(params)
-    try:
-        r = requests.get(BASE + path, params=p,
-                         headers={**UA, "Accept-EncKey": token_hint(tok)},
-                         timeout=timeout)
-        if r.status_code != 200:
-            print(f"[cninfo] {name} HTTP {r.status_code}")
+    import time as _t
+    for attempt in range(retries + 1):
+        try:
+            r = requests.get(BASE + path, params=p, headers=UA, timeout=timeout)
+            if r.status_code in (502, 503, 504) and attempt < retries:
+                _t.sleep(1.2 * (attempt + 1))
+                continue
+            if r.status_code != 200:
+                print(f"[cninfo] {name} HTTP {r.status_code}")
+                return None
+            data = r.json()
+            code = data.get("resultcode")
+            if code == 200:
+                recs = data.get("records") or []
+                return recs if isinstance(recs, list) else None
+            if code in (415, 416):
+                return None   # 未购买/VIP：静默跳过
+            print(f"[cninfo] {name} 返回 {code}: {str(data.get('resultmsg'))[:50]}")
             return None
-        data = r.json()
-        recs = data.get("records") or data.get("data") or []
-        if isinstance(recs, dict):
-            recs = recs.get("records") or []
-        return recs if isinstance(recs, list) else None
-    except Exception as e:
-        print(f"[cninfo] {name} 调用失败: {type(e).__name__}: {str(e)[:100]}")
-        return None
+        except Exception as e:
+            if attempt < retries:
+                _t.sleep(1.2 * (attempt + 1))
+                continue
+            print(f"[cninfo] {name} 调用失败: {type(e).__name__}: {str(e)[:70]}")
+            return None
+    return None
 
 
-# ---------------------------------------------------------------- 业务封装
-def fetch_financial_statements(company_code):
-    """
-    获取三大报表（资产负债表 + 利润表）。返回 dict 或 None。
-    """
-    result = {"balance": None, "income": None, "source": "巨潮官方API(p_stock2300/2301)"}
-    b = call("balance_sheet", {"scode": str(company_code)})
-    i = call("income_statement", {"scode": str(company_code)})
-    if b:
-        result["balance"] = b[-1] if isinstance(b, list) else b
-    if i:
-        result["income"] = i[-1] if isinstance(i, list) else i
-    return result if (result["balance"] or result["income"]) else None
+def config_status(force=False):
+    if _STATUS["checked"] and not force:
+        return {"token_configured": bool(_STATUS["token"]),
+                "free_ok": _STATUS["free_ok"],
+                "vip_blocked": _STATUS["vip_blocked"],
+                "note": _STATUS["note"]}
+    tok = _read_token()
+    if not tok:
+        note = ("未配置 CNINFO_ACCESS_TOKEN（巨潮/深证信官方 access_token）："
+                "配置后研报数据将优先取自巨潮官方 API。")
+        _STATUS.update({"checked": True, "token": "", "free_ok": [],
+                        "vip_blocked": [], "note": note})
+        return {"token_configured": False, "free_ok": [], "vip_blocked": [], "note": note}
+    test = call("latest_report_date", {"scode": "000001"})
+    if test:
+        free_ok = [k for k, v in ENDPOINTS.items() if v[2] == "free"]
+        note = f"巨潮官方 API 已启用（{len(free_ok)} 个免费接口可用）"
+    else:
+        free_ok = []
+        note = "巨潮 API 已配置 token，但调用失败（网络受限或 token 过期）"
+    vip_blocked = [] if call("income_statement", {"scode": "000001"}) else \
+        [k for k, v in ENDPOINTS.items() if v[2] == "vip"]
+    _STATUS.update({"checked": True, "token": tok, "free_ok": free_ok,
+                    "vip_blocked": vip_blocked, "note": note})
+    return {"token_configured": True, "free_ok": free_ok,
+            "vip_blocked": vip_blocked, "note": note}
+
+
+def status_markdown():
+    st = config_status()
+    if not st["token_configured"]:
+        return f"ℹ️ {st['note']}"
+    if st["free_ok"]:
+        return f"✅ 巨潮官方 API 已启用：{st['note']}（VIP 接口 {len(st['vip_blocked'])} 个无权限，自动跳过）"
+    return f"⚠️ {st['note']}"
+
+
+# ---------------------------------------------------------------- 业务
+def _map(row, mapping):
+    """按映射表转换字段，保留原字段名兜底。"""
+    out = {}
+    for k, v in (row or {}).items():
+        out[mapping.get(k, k)] = v
+    return out
 
 
 def fetch_performance_express(company_code):
-    """业绩快报（营收/净利润/同比）。"""
+    """业绩快报（已映射中文字段）。"""
     recs = call("performance_express", {"scode": str(company_code)})
-    return (recs[-1] if recs else None)
+    return [_map(r, PERF_FIELDS) for r in (recs or [])]
 
 
-def fetch_notices(company_code, limit=20):
-    """公告基本信息列表。"""
+def fetch_notices(company_code, limit=200):
+    """
+    公告列表（已映射中文字段，含 PDF 直链）。
+    返回按日期倒序的列表。
+    """
     recs = call("notice_basic", {"scode": str(company_code)})
     if not recs:
         return []
-    return recs[:limit]
+    mapped = [_map(r, NOTICE_FIELDS) for r in recs]
+    mapped.sort(key=lambda x: str(x.get("公告日期", "")), reverse=True)
+    return mapped[:limit]
+
+
+def fetch_periodic_reports_pdf(company_code, kinds=("年度报告", "季度报告", "半年度报告"), limit=6):
+    """
+    获取定期报告的 **PDF 直链**（研报自动下载年报/季报用）。
+    返回 [{"title","date","url","kind"}]
+    """
+    notices = fetch_notices(company_code, limit=400)
+    out = []
+    for n in notices:
+        title = str(n.get("公告标题", ""))
+        url = str(n.get("PDF链接", "") or "")
+        if not url.lower().startswith("http"):
+            continue
+        kind = None
+        for k in kinds:
+            if k in title:
+                kind = k
+                break
+        if not kind:
+            continue
+        # 排除摘要/英文版/审计报告等非正文
+        if any(x in title for x in ("摘要", "英文", "审计报告", "意见", "更正", "问询")):
+            continue
+        out.append({"title": title, "date": str(n.get("公告日期", ""))[:10],
+                    "url": url, "kind": kind})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_biz_income_dist(company_code):
+    """主营业务收入行业分布（业务结构）。"""
+    recs = call("biz_income_dist", {"scode": str(company_code)})
+    return [_map(r, BIZ_FIELDS) for r in (recs or [])]
+
+
+def fetch_dividend(company_code, limit=15):
+    """分红转增信息（按报告期倒序）。"""
+    recs = call("dividend", {"scode": str(company_code)})
+    if not recs:
+        return []
+    mapped = [_map(r, DIV_FIELDS) for r in recs]
+    mapped.sort(key=lambda x: str(x.get("分红报告期", "")), reverse=True)
+    return mapped[:limit]
 
 
 def fetch_latest_report_date(company_code):
     recs = call("latest_report_date", {"scode": str(company_code)})
-    return (recs[0] if recs else None)
+    return recs[0] if recs else None
 
 
-def status_markdown():
-    """供页面展示的巨潮 API 状态说明。"""
-    ok, note = available()
-    if ok:
-        return f"✅ 巨潮官方 API 已启用（数据优先取自巨潮）：{note}"
-    return f"ℹ️ 巨潮官方 API 未启用：{note}。当前使用东方财富/akshare 等公开数据源，功能不受影响。"
+def build_cninfo_context(company_code, company_name=""):
+    """汇总巨潮数据为可注入研报 prompt 的文本。"""
+    if not _read_token():
+        return {"text": "", "sections": [], "ok": False}
+    parts, sections = [], []
+
+    rd = fetch_latest_report_date(company_code)
+    if rd:
+        parts.append(f"【最新财务报告期（巨潮官方）】{rd.get('RPTDATE') or rd.get('ENDDATE') or rd}")
+        sections.append("latest_report_date")
+
+    perf = fetch_performance_express(company_code)
+    if perf:
+        parts.append(f"【业绩快报（巨潮官方，共 {len(perf)} 期，按报告期倒序）】")
+        for row in sorted(perf, key=lambda x: str(x.get("公告日期", x.get("DECLAREDATE", ""))),
+                          reverse=True)[:5]:
+            kv = "；".join(f"{k}={v}" for k, v in row.items()
+                          if v not in (None, "") and k not in ("F001V", "F002V"))
+            parts.append("  • " + kv)
+        sections.append("performance_express")
+
+    biz = fetch_biz_income_dist(company_code)
+    if biz:
+        parts.append(f"【主营业务收入行业分布（巨潮官方，共 {len(biz)} 条）】")
+        for row in biz[:8]:
+            kv = "；".join(f"{k}={v}" for k, v in row.items() if v not in (None, ""))
+            parts.append("  • " + kv)
+        sections.append("biz_income_dist")
+
+    div = fetch_dividend(company_code, limit=5)
+    if div:
+        parts.append("【分红转增（巨潮官方，最近 5 期）】")
+        for row in div:
+            kv = "；".join(f"{k}={v}" for k, v in row.items() if v not in (None, ""))
+            parts.append("  • " + kv)
+        sections.append("dividend")
+
+    notices = fetch_notices(company_code, limit=10)
+    if notices:
+        parts.append("【最新公告（巨潮官方，含 PDF 直链）】")
+        for row in notices[:10]:
+            parts.append(f"  • {row.get('公告日期','')} {row.get('公告标题','')} | PDF: {row.get('PDF链接','')}")
+        sections.append("notice_basic")
+
+    text = "\n".join(parts)
+    return {"text": text, "sections": sections, "ok": bool(text)}
 
 
 if __name__ == "__main__":
     print("token 已配置:", has_token())
-    ok, note = available()
-    print("available:", ok, "|", note)
     print(status_markdown())
-    for k, v in ENDPOINTS.items():
-        print(f"  {k:20s} {v[0]:28s} {v[1]}")
+    print("\n定期报告 PDF 直链（平安银行）:")
+    for r in fetch_periodic_reports_pdf("000001", limit=3):
+        print(f"  [{r['kind']}] {r['date']} {r['title'][:36]}")
+        print(f"        {r['url']}")
+    ctx = build_cninfo_context("000001", "平安银行")
+    print("\n数据节:", ctx["sections"])
+    print(ctx["text"][:600])
