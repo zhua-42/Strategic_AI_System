@@ -1643,12 +1643,19 @@ _start_rag_background()
 # --- 7. 传统 AI 研究页面侧边栏 ---
 with st.sidebar:
     # ===== 巨潮官方 API 状态（优先数据源） =====
-    with st.expander("🌐 巨潮官方数据源", expanded=False):
+    with st.expander("🌐 巨潮官方数据源（优先）", expanded=False):
         st.caption(cnii.status_markdown())
-        st.caption("已接入接口：个股资产负债表/利润表/业绩快报/分红转增/主要股东/"
-                   "主营业务收入行业分布/最新报告日期/公告基本信息（共 10 个核心接口）。"
-                   "配置 `CNINFO_ACCESS_TOKEN` 后，研报所需数据优先取自巨潮官方 API；"
-                   "未配置时自动使用东方财富/akshare 等公开数据源，功能不受影响。")
+        _cn_status = cnii.config_status()
+        if _cn_status.get("token_configured"):
+            st.caption(f"✅ 可用接口：业绩快报 / 公告（含 PDF 直链）/ 分红转增 / "
+                       f"主营业务收入分布 / 最新报告期（共 {len(_cn_status.get('free_ok', []))} 个）")
+            if _cn_status.get("vip_blocked"):
+                st.caption(f"🔒 需 VIP 升级：{len(_cn_status['vip_blocked'])} 个"
+                           "（个股三张报表/公司概况），当前自动跳过，不影响功能")
+        else:
+            st.caption("已接入接口：业绩快报 / 公告（含 PDF 直链）/ 分红转增 / "
+                       "主营业务收入行业分布 / 最新报告日期。"
+                       "配置 `CNINFO_ACCESS_TOKEN` 后研报数据优先取自巨潮官方 API。")
 
     # ===== 存储健康状态（解决 Streamlit 托管环境存储问题） =====
     _stor = stor.storage_status()
@@ -1968,6 +1975,7 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
     log_callback(f"🧠 [Query Agent] 对齐行业分类 -> {aligned_industry}，需求解析: {research_requirement}")
 
     company_data = None
+    cninfo_ctx = {"text": "", "sections": [], "ok": False}
     if company_name:
         # 🌐 巨潮官方 API 优先（配置 CNINFO_ACCESS_TOKEN 后启用）
         cninfo_data = None
@@ -1975,13 +1983,30 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
             if cnii.has_token():
                 _code = rdl._get_stock_code(company_name)
                 if _code:
-                    _fin = cnii.fetch_financial_statements(_code)
+                    # 汇总巨潮官方数据（业绩快报/主营构成/分红/公告）
+                    cninfo_ctx = cnii.build_cninfo_context(_code, company_name)
                     _perf = cnii.fetch_performance_express(_code)
-                    if _fin or _perf:
-                        cninfo_data = {"financial": _fin, "performance": _perf,
-                                       "code": _code, "source": "巨潮官方API"}
-                        log_callback(f"🌐 [CNINFO] 已从巨潮官方 API 获取【{company_name}】财务数据（优先数据源）")
-                    else:
+                    if cninfo_ctx.get("ok"):
+                        log_callback(f"🌐 [CNINFO] 已从巨潮官方 API 获取【{company_name}】"
+                                     f"数据（{len(cninfo_ctx.get('sections', []))} 类，优先数据源）")
+                    # 用最新业绩快报补全财务指标
+                    if _perf:
+                        try:
+                            _latest = sorted(_perf, key=lambda x: str(x.get("公告日期", "")),
+                                             reverse=True)[0]
+                            cninfo_data = {
+                                "name": company_name, "code": _code,
+                                "roe": float(_latest.get("净资产收益率(%)") or 0),
+                                "margin": 0.0, "turnover": 0.0, "multiplier": 1.5,
+                                "cash": 0.0, "eps": float(_latest.get("每股收益(元)") or 0),
+                                "net_profit": float(_latest.get("净利润(元)") or 0),
+                                "total_assets": float(_latest.get("总资产(元)") or 0),
+                                "equity": float(_latest.get("股东权益(元)") or 0),
+                                "source": "巨潮官方API·业绩快报",
+                            }
+                        except Exception as _pe:
+                            print(f"[CNINFO] 业绩快报表解析失败: {_pe}")
+                    if not cninfo_ctx.get("ok") and not cninfo_data:
                         log_callback("🌐 [CNINFO] 巨潮 API 未返回数据，降级为本地库/东财接口")
             else:
                 log_callback("🌐 [CNINFO] 未配置巨潮 access_token，使用东财/本地数据源（可在 Secrets 配置 CNINFO_ACCESS_TOKEN 启用）")
@@ -1989,12 +2014,19 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
             log_callback(f"🌐 [CNINFO] 调用异常（降级）：{str(_cn_err)[:70]}")
 
         company_data = get_company_data(company_name)
-        # 若巨潮拿到数据而本地库没有，用巨潮数据补位
+        # 若本地库没有该公司，用巨潮业绩快报数据补位（真实官方数据）
         if company_data is None and cninfo_data:
-            company_data = {"name": company_name, "industry": aligned_industry,
-                            "year": period, "roe": 0, "margin": 0, "turnover": 0,
-                            "multiplier": 1.5, "cash": 0,
-                            "pain_point": "数据来源：巨潮官方API（字段待解析）"}
+            company_data = {
+                "name": cninfo_data["name"], "industry": aligned_industry,
+                "year": period, "roe": cninfo_data["roe"], "margin": 0.0,
+                "turnover": 0.0, "multiplier": 1.5, "cash": 0.0,
+                "gross_margin": 0.0, "eps": cninfo_data.get("eps", 0.0),
+                "net_profit": cninfo_data.get("net_profit", 0),
+                "total_assets": cninfo_data.get("total_assets", 0),
+                "total_liability": max(cninfo_data.get("total_assets", 0) - cninfo_data.get("equity", 0), 0),
+                "pain_point": "数据来源：巨潮官方API·业绩快报（净利润/总资产/ROE/EPS 为官方值）",
+            }
+            log_callback(f"🌐 [CNINFO] 本地库无该公司，已用巨潮业绩快报补位（ROE={company_data['roe']}%）")
 
     # 杜邦分析 + 财务质量审计提示词 (Financial Agent)
     if company_data:
@@ -2346,6 +2378,9 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
     ======== 公司定期报告数据（系统自动下载的年报/季报，或本地财务数据）========
     {report_digest[:6000] if report_digest else "（本次未获取到定期报告原文，请基于财务数据库指标分析）"}
 
+    ======== 巨潮官方 API 数据（深证信，权威数据源优先）========
+    {cninfo_ctx.get("text", "")[:5000] if cninfo_ctx.get("ok") else "（本次未获取到巨潮官方数据，请基于其他数据源分析）"}
+
     自评检验结果反馈：
     {res_verifier}
 
@@ -2407,6 +2442,7 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
             "company_revenue_series": get_company_revenue_series(company_name) if company_name else {},
             "leader_series": leader_payload if leader_payload.get("ok") else {},
             "valuation": valuation_result,
+            "cninfo": cninfo_ctx,
         }
     else:
         base_size = 500 if "银" in db_data["industry_name"] or "白酒" in db_data["industry_name"] else 200
@@ -2450,6 +2486,7 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
             "kline_quotes": _kline_quotes,
             "leader_series": leader_payload if leader_payload.get("ok") else {},
             "valuation": valuation_result,
+            "cninfo": cninfo_ctx,
         }
 
     final_text = f"{res_report}\n\n```json\n{json.dumps(chart_data)}\n```"
