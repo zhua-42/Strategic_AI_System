@@ -245,7 +245,8 @@ def fetch_hk_financial(code):
 
 def fetch_us_financial(code):
     """美股财务指标（akshare）。返回标准化 dict 或 None。"""
-    for indicator in ("年报", "单季度"):
+    # akshare 仅接受：年报 / 单季报 / 累计季报
+    for indicator in ("年报", "单季报", "累计季报"):
         try:
             import akshare as ak
             df = ak.stock_financial_us_analysis_indicator_em(symbol=str(code), indicator=indicator)
