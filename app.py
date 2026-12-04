@@ -1754,9 +1754,9 @@ with st.sidebar:
             st.caption("已接入接口：业绩快报 / 公告（含 PDF 直链）/ 分红转增 / "
                        "主营业务收入行业分布 / 最新报告日期。"
                        "配置 `CNINFO_ACCESS_TOKEN` 后研报数据优先取自巨潮官方 API。")
-        st.caption("📚 覆盖范围：**A 股全市场**（沪/深/北交所）——这是本站当前接入的接口。"
-                   "同一平台另有港股 `hk/p_hk40xx`、港股公告 `info/p_info3013`、海外/中概股 `oversea/*` 接口"
-                   "（需单独开通权限），港美股公司目前走东财港美股接口 + 官方披露平台。")
+        st.caption("📚 覆盖范围：**A 股全市场**（沪/深/北交所）+ **港股**（公司概况 / 重要指标表 / 分红派息，"
+                   "本轮已接入 `hk/p_hk4001`、`hk/p_hk4025`、`hk/p_hk4018`）。"
+                   "美股不在巨潮覆盖范围内，走东财美股接口 + SEC EDGAR。")
 
     # ===== 存储健康状态（解决 Streamlit 托管环境存储问题） =====
     _stor = stor.storage_status()
@@ -2086,9 +2086,10 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
         except Exception:
             pass
         _is_a_share = bool(_mkt_info and _mkt_info.get("market") == "A")
-        if _mkt_info and not _is_a_share:
+        _is_hk = bool(_mkt_info and _mkt_info.get("market") == "HK")
+        if _mkt_info and not _is_a_share and not _is_hk:
             log_callback(f"🌐 [CNINFO] 「{company_name}」为{_mkt_info.get('market')}市场公司"
-                         f"（{_mkt_info.get('code')}），巨潮仅覆盖A股，改走东财港美股接口")
+                         f"（{_mkt_info.get('code')}），巨潮接口未覆盖美股，改走东财美股接口 + SEC EDGAR")
         try:
             if cnii.has_token() and _is_a_share:
                 _code = _mkt_info.get("code", "")
@@ -2122,25 +2123,72 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
                                          "已自动降级为东财/本地数据。请到 webapi.cninfo.com.cn 重新获取 token 并更新 Secrets。")
                         else:
                             log_callback("🌐 [CNINFO] 巨潮 API 未返回数据（该股可能无快报/网络受限），降级为本地库/东财接口")
+            elif cnii.has_token() and _is_hk:
+                # 🌐 港股官方数据（同一平台的 hk/p_hk40xx 分组，token 通用）
+                _code = _mkt_info.get("code", "")
+                if _code:
+                    cninfo_ctx = cnii.build_hk_cninfo_context(_code, company_name)
+                    _hk_fin = None
+                    try:
+                        _hk_fin = cnii.fetch_hk_financials(_code)
+                    except Exception as _hke:
+                        print(f"[CNINFO-HK] 指标解析失败: {_hke}")
+                    if cninfo_ctx.get("ok"):
+                        log_callback(f"🌐 [CNINFO] 已从巨潮官方 API 获取【{company_name}】港股数据"
+                                     f"（{len(cninfo_ctx.get('sections', []))} 类：公司概况/财务指标/分红）")
+                    if _hk_fin:
+                        cninfo_data = {
+                            "name": _hk_fin.get("name") or company_name,
+                            "code": _code,
+                            "roe": _hk_fin.get("roe") or 0.0,
+                            "margin": _hk_fin.get("margin") or 0.0,
+                            "gross_margin": _hk_fin.get("gross_margin") or 0.0,
+                            "eps": _hk_fin.get("eps") or 0.0,
+                            "net_profit": _hk_fin.get("net_profit") or 0.0,
+                            "revenue": _hk_fin.get("revenue") or 0.0,
+                            "total_assets": _hk_fin.get("total_assets") or 0.0,
+                            "equity": _hk_fin.get("equity") or 0.0,
+                            "debt_ratio": _hk_fin.get("debt_ratio") or 0.0,
+                            "report_period": _hk_fin.get("period", ""),
+                            "report_kind": _hk_fin.get("report_kind", ""),
+                            "source": _hk_fin.get("source", "巨潮官方API·港股"),
+                        }
+                        log_callback(f"🌐 [CNINFO] 港股官方指标：ROE={_hk_fin.get('roe'):.2f}% "
+                                     f"毛利率={_hk_fin.get('gross_margin'):.2f}% "
+                                     f"净利率={_hk_fin.get('margin'):.2f}% "
+                                     f"报告期={_hk_fin.get('period','')}（{_hk_fin.get('report_kind','')}）")
+                    if not cninfo_ctx.get("ok") and not cninfo_data:
+                        if cnii.token_expired():
+                            log_callback("🌐 [CNINFO] 巨潮 access_token 已过期（405）→ 港股数据降级为东财港股接口")
+                        else:
+                            log_callback("🌐 [CNINFO] 港股官方接口未返回指标（银行股或该股无官方指标表），"
+                                         "降级为东财港股财务接口")
             else:
                 log_callback("🌐 [CNINFO] 未配置巨潮 access_token，使用东财/本地数据源（可在 Secrets 配置 CNINFO_ACCESS_TOKEN 启用）")
         except Exception as _cn_err:
             log_callback(f"🌐 [CNINFO] 调用异常（降级）：{str(_cn_err)[:70]}")
 
         company_data = get_company_data(company_name)
-        # 若本地库没有该公司，用巨潮业绩快报数据补位（真实官方数据）
+        # 若本地库没有该公司，用巨潮官方数据补位（A股业绩快报 / 港股重要指标表）
         if company_data is None and cninfo_data:
+            _cn_src = cninfo_data.get("source", "巨潮官方API")
             company_data = {
                 "name": cninfo_data["name"], "industry": aligned_industry,
-                "year": period, "roe": cninfo_data["roe"], "margin": 0.0,
+                "year": cninfo_data.get("report_period") or period,
+                "roe": cninfo_data["roe"],
+                "margin": cninfo_data.get("margin", 0.0) or 0.0,
                 "turnover": 0.0, "multiplier": 1.5, "cash": 0.0,
-                "gross_margin": 0.0, "eps": cninfo_data.get("eps", 0.0),
+                "gross_margin": cninfo_data.get("gross_margin", 0.0) or 0.0,
+                "eps": cninfo_data.get("eps", 0.0),
                 "net_profit": cninfo_data.get("net_profit", 0),
                 "total_assets": cninfo_data.get("total_assets", 0),
                 "total_liability": max(cninfo_data.get("total_assets", 0) - cninfo_data.get("equity", 0), 0),
-                "pain_point": "数据来源：巨潮官方API·业绩快报（净利润/总资产/ROE/EPS 为官方值）",
+                "pain_point": (f"数据来源：{_cn_src}（ROE/净利润/总资产/EPS 为官方披露值"
+                               + (f"，报告期 {cninfo_data.get('report_period')}" if cninfo_data.get("report_period") else "")
+                               + "）"),
             }
-            log_callback(f"🌐 [CNINFO] 本地库无该公司，已用巨潮业绩快报补位（ROE={company_data['roe']}%）")
+            log_callback(f"🌐 [CNINFO] 本地库无该公司，已用{_cn_src}补位"
+                         f"（ROE={company_data['roe']:.2f}% 毛利率={company_data['gross_margin']:.2f}%）")
         # 若仍无（港股/美股/未上市），尝试全球市场数据（东财港股/美股财务指标）
         if company_data is None:
             try:
