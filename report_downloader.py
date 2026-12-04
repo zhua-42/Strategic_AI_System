@@ -48,61 +48,79 @@ def _log(msg):
     print(f"[report_downloader] {msg}")
 
 
-def _get_stock_code(company_name):
-    """公司名 -> 6 位代码：优先本地库（456导入/申万映射），其次 news_fetcher 在线查询。"""
+def _get_stock_code_info(company_name):
+    """
+    公司名 -> {"market": "A"/"HK"/"US", "code": ...}（统一走多市场识别）。
+    关键：**优先用 global_company_data.lookup_code_any**，它能正确解析申万表的
+    市场后缀（JD.O=美股 / 0700.HK=港股 / 000725.SZ=A股），避免"京东"被误判成"京东方A"。
+    """
+    name = str(company_name or "").strip()
+    if not name:
+        return None
+    try:
+        import global_company_data as _gcd
+        return _gcd.lookup_code_any(name)
+    except Exception:
+        pass
+    # 兜底：仅 A 股
+    code = _get_stock_code_a_share(name)
+    return {"market": "A", "code": code, "name": name} if code else None
+
+
+def _get_stock_code_a_share(company_name):
+    """公司名 -> A 股 6 位代码（精确优先，避免模糊误匹配）。"""
     name = str(company_name or "").strip()
     if not name:
         return ""
-    # 1) 本地 financial_statements / company_financial（如有代码列）
+    # 1) 本地库**精确匹配**
     try:
         import sqlite3
         conn = sqlite3.connect(os.path.join(BASE_DIR, "financial_research.db"))
         cur = conn.cursor()
-        for table, name_col, code_col in [
-            ("financial_statements", "short_name", "stkcd"),
-            ("company_financial", "company_name", None),
-        ]:
-            try:
-                if code_col:
-                    row = cur.execute(
-                        f"SELECT {code_col} FROM {table} WHERE {name_col} LIKE ? LIMIT 1",
-                        (f"%{name}%",)).fetchone()
-                    if row and row[0]:
-                        conn.close()
-                        return str(row[0]).zfill(6)
-            except Exception:
-                continue
+        row = cur.execute(
+            "SELECT stkcd FROM financial_statements WHERE short_name = ? LIMIT 1", (name,)).fetchone()
+        if row and row[0]:
+            conn.close()
+            return str(row[0]).zfill(6)
         conn.close()
     except Exception:
         pass
-    # 2) 申万行业映射表（本地 xlsx，含公司简称与股票代码）
+    # 2) 申万映射表**精确匹配**（解析市场后缀，只返回 A 股）
     try:
         import pandas as pd
         mp = os.path.join(BASE_DIR, "knowledge", "industry", "最新个股申万行业分类(完整版-截至7月末).xlsx")
         if os.path.exists(mp):
             df = pd.read_excel(mp, dtype=str)
             df.columns = [c.strip() for c in df.columns]
-            # 关键：优先精确匹配「股票代码」，避免误取「行业代码」等列
-            code_col = None
-            for cand in ("股票代码", "证券代码", "代码", "Code"):
-                if cand in df.columns:
-                    code_col = cand
-                    break
+            code_col = "股票代码" if "股票代码" in df.columns else None
             name_col = next((c for c in df.columns if "简称" in c or "名称" in c), None)
             if code_col and name_col:
-                hit = df[df[name_col].astype(str).str.contains(name, na=False)]
+                hit = df[df[name_col].astype(str).str.strip() == name]
                 if not hit.empty:
-                    raw = str(hit.iloc[0][code_col]).split(".")[0].strip()
-                    if raw and raw.lower() not in ("nan", "none", ""):
+                    raw = str(hit.iloc[0][code_col]).strip().upper()
+                    if "." in raw:
+                        code, suffix = raw.rsplit(".", 1)
+                        if suffix in ("SZ", "SH", "BJ"):
+                            return code.zfill(6)
+                        return ""   # 港股/美股不返回 A 股代码
+                    if raw.isdigit():
                         return raw.zfill(6)
     except Exception:
         pass
-    # 3) 在线查询（akshare 全市场名单，带缓存）
+    # 3) 在线查询（akshare 全市场 A 股名单）
     try:
         from news_fetcher import lookup_stock_code
         return lookup_stock_code(company_name)
     except Exception:
         return ""
+
+
+def _get_stock_code(company_name):
+    """公司名 -> A 股 6 位代码（兼容旧调用；非 A 股返回空）。"""
+    info = _get_stock_code_info(company_name)
+    if info and info.get("market") == "A":
+        return info.get("code", "")
+    return ""
 
 
 def _fetch_em_announcements(stock_code, page_size=50):
@@ -230,20 +248,79 @@ def _download_pdf(url, timeout=45):
 
 def download_company_reports(company_name, kinds=("年报", "季报"), max_files=2, save=True):
     """
-    下载某公司最新定期报告 PDF。
+    下载某公司最新定期报告 PDF（支持 A 股 / 港股 / 美股）。
     数据源优先级：
-      1) 巨潮官方 API（p_info3015 返回 PDF 直链，最可靠、最权威）
-      2) 东方财富公告 PDF 直链
-      3) 巨潮资讯公告查询（adjunctUrl）
-    返回 {"ok", "code", "files": [...], "note", "source"}
+      A 股：巨潮官方 API（PDF直链）→ 东财公告直链 → 巨潮网页公告
+      港股：港交所披露易 → 网络搜索年报 PDF
+      美股：SEC EDGAR → 网络搜索年报 PDF
+    返回 {"ok", "code", "files": [...], "note", "source", "market"}
     """
-    result = {"ok": False, "code": "", "files": [], "note": "", "source": ""}
-    code = _get_stock_code(company_name)
-    if not code:
-        result["note"] = f"未找到「{company_name}」的股票代码"
+    result = {"ok": False, "code": "", "files": [], "note": "", "source": "", "market": ""}
+    info = _get_stock_code_info(company_name)
+    if not info:
+        result["note"] = f"未找到「{company_name}」的股票代码（A股/港股/美股均未匹配）"
         return result
+    market = info.get("market", "A")
+    code = info.get("code", "")
     result["code"] = code
+    result["market"] = market
 
+    # ============ 港股 / 美股：走官方披露平台 + 网络搜索 ============
+    if market in ("HK", "US"):
+        picked = []
+        # 1) 网络搜索年报 PDF（最通用）
+        try:
+            import global_company_data as _gcd
+            _ar = _gcd.search_annual_report(company_name)
+            for p in _ar.get("pdfs", [])[:max_files + 2]:
+                title = p.get("title", "")
+                kind = "年报" if ("年报" in title or "年度报告" in title or "annual" in title.lower()) else "季报"
+                if kind not in kinds:
+                    continue
+                picked.append({"title": title, "date": "", "url": p["url"],
+                               "kind": kind, "src": "网络搜索年报PDF"})
+            if picked:
+                _log(f"网络搜索到 {len(picked)} 份 {market} 定期报告 PDF")
+        except Exception as e:
+            _log(f"港美股年报搜索失败: {e}")
+
+        # 下载
+        os.makedirs(SAVE_DIR, exist_ok=True)
+        downloaded = []
+        for p in picked[:max_files]:
+            if not p.get("url"):
+                continue
+            pdf = _download_pdf(p["url"])
+            if not pdf:
+                continue
+            safe_title = re.sub(r'[\\/:*?"<>|]', "_", p["title"])[:80]
+            fname = f"{company_name}_{safe_title}.pdf"
+            path = os.path.join(SAVE_DIR, fname)
+            try:
+                with open(path, "wb") as f:
+                    f.write(pdf)
+                downloaded.append({"path": path, "title": p["title"], "date": p.get("date", ""),
+                                   "kind": p["kind"], "size": len(pdf), "source": p.get("src", "")})
+                _log(f"已下载 {fname} ({len(pdf)/1024:.0f} KB)")
+            except Exception as e:
+                _log(f"保存失败 {fname}: {e}")
+
+        result["files"] = downloaded
+        result["ok"] = bool(downloaded)
+        result["source"] = "网络搜索年报PDF" if downloaded else ""
+        if downloaded:
+            result["note"] = f"成功下载 {len(downloaded)} 份报告（{market}，来源：网络搜索）"
+        else:
+            # 提供官方入口指引
+            if market == "HK":
+                result["note"] = (f"港股「{company_name}」({code}) 年报请到港交所披露易下载："
+                                  f"https://www.hkexnews.hk/search/titlesearch.xhtml?lang=ZH")
+            else:
+                result["note"] = (f"美股「{company_name}」({code}) 年报（10-K）请到 SEC EDGAR 下载："
+                                  f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={code}&type=10-K")
+        return result
+
+    # ============ A 股：巨潮官方 API → 东财 → 巨潮网页 ============
     picked = []
     # ---------- 1) 巨潮官方 API：PDF 直链（最优） ----------
     try:
@@ -375,52 +452,131 @@ def _local_financial_digest(company_name, code=""):
 
 def fetch_stock_quotes(company_name, days=60):
     """
-    获取个股日 K 线行情：优先本地库（456 导入），其次东方财富在线接口（akshare）。
+    获取个股日 K 线行情（支持 A股 / 港股 / 美股）：
+      1) 本地库（456 导入的 A 股行情）
+      2) 在线：A股 stock_zh_a_hist / 港股 stock_hk_daily / 美股 stock_us_daily
     返回 [{"date","open","high","low","close","volume"}]。
     """
-    code = _get_stock_code(company_name)
-    if not code:
+    info = _get_stock_code_info(company_name)
+    if not info:
+        _log(f"未识别「{company_name}」的股票代码（A股/港股/美股）")
         return []
-    # 1) 本地库
-    try:
-        import sqlite3
-        conn = sqlite3.connect(os.path.join(BASE_DIR, "financial_research.db"))
-        rows = conn.execute(
-            "SELECT trade_date, open, high, low, close, volume FROM stock_daily_quotes "
-            "WHERE code=? ORDER BY trade_date DESC LIMIT ?", (code, int(days))).fetchall()
-        conn.close()
-        if rows:
-            out = []
-            for d, o, h, lo, c, v in rows:
-                out.append({"date": _norm_date_inline(d), "open": o, "high": h,
-                            "low": lo, "close": c, "volume": v})
-            return sorted(out, key=lambda x: x["date"])
-    except Exception as e:
-        _log(f"本地行情读取失败: {e}")
-    # 2) 在线接口（akshare 东方财富日线）
+    market = info.get("market", "A")
+    code = info.get("code", "")
+
+    # 1) 本地库（仅 A 股行情表）
+    if market == "A":
+        try:
+            import sqlite3
+            conn = sqlite3.connect(os.path.join(BASE_DIR, "financial_research.db"))
+            rows = conn.execute(
+                "SELECT trade_date, open, high, low, close, volume FROM stock_daily_quotes "
+                "WHERE code=? ORDER BY trade_date DESC LIMIT ?", (code, int(days))).fetchall()
+            conn.close()
+            if rows:
+                out = []
+                for d, o, h, lo, c, v in rows:
+                    out.append({"date": _norm_date_inline(d), "open": o, "high": h,
+                                "low": lo, "close": c, "volume": v})
+                _log(f"本地库获取 {company_name} 行情 {len(out)} 条")
+                return sorted(out, key=lambda x: x["date"])
+        except Exception as e:
+            _log(f"本地行情读取失败: {e}")
+
+    # 2) 在线接口（按市场分发，多接口依次尝试，任一成功即返回）
     try:
         import akshare as ak
         import datetime as _dt
-        end = _dt.date.today().strftime("%Y%m%d")
-        start = (_dt.date.today() - _dt.timedelta(days=int(days) * 2)).strftime("%Y%m%d")
-        df = ak.stock_zh_a_hist(symbol=code, period="daily",
-                                start_date=start, end_date=end, adjust="qfq")
-        if df is None or len(df) == 0:
-            return []
-        df = df.tail(int(days))
-        out = []
-        for _, r in df.iterrows():
-            out.append({
-                "date": str(r.get("日期"))[:10],
-                "open": float(r.get("开盘") or 0), "high": float(r.get("最高") or 0),
-                "low": float(r.get("最低") or 0), "close": float(r.get("收盘") or 0),
-                "volume": float(r.get("成交量") or 0) * 100,
-            })
-        _log(f"在线获取 {company_name} 日线 {len(out)} 条")
-        return out
-    except Exception as e:
-        _log(f"在线行情获取失败 {company_name}: {e}")
+        _end = _dt.date.today().strftime("%Y%m%d")
+        _start = (_dt.date.today() - _dt.timedelta(days=max(int(days) * 2, 120))).strftime("%Y%m%d")
+        _code5 = str(code).zfill(5)
+        _code_us = str(code).upper()
+
+        attempts = []
+        if market == "A":
+            attempts.append(("stock_zh_a_hist",
+                             {"symbol": code, "period": "daily",
+                              "start_date": _start, "end_date": _end, "adjust": "qfq"}, 100))
+        elif market == "HK":
+            attempts.append(("stock_hk_hist",
+                             {"symbol": _code5, "period": "daily",
+                              "start_date": _start, "end_date": _end, "adjust": "qfq"}, 1))
+            attempts.append(("stock_hk_daily", {"symbol": _code5, "adjust": "qfq"}, 1))
+        else:
+            # 美股：东财 hist 需要市场前缀（105=纳斯达克 / 106=纽交所 / 107=美交所）
+            for _mk in ("105", "106", "107"):
+                attempts.append(("stock_us_hist",
+                                 {"symbol": f"{_mk}.{_code_us}", "period": "daily",
+                                  "start_date": _start, "end_date": _end, "adjust": "qfq"}, 1))
+            attempts.append(("stock_us_daily", {"symbol": _code_us, "adjust": "qfq"}, 1))
+
+        _errs = []
+        for _fn_name, _kwargs, _vol_mult in attempts:
+            try:
+                _fn = getattr(ak, _fn_name, None)
+                if _fn is None:
+                    continue
+                _df = _fn(**_kwargs)
+                _quotes = _df_to_quotes(_df, days=int(days), vol_mult=_vol_mult)
+                if _quotes:
+                    _log(f"在线获取 {company_name}（{market} {code}）日线 {len(_quotes)} 条"
+                         f"（{_fn_name}）")
+                    return _quotes
+                _errs.append(f"{_fn_name}:空")
+            except Exception as _e:
+                _errs.append(f"{_fn_name}:{type(_e).__name__}")
+        _log(f"{market} 行情接口均未返回数据（{company_name}/{code}）: {'；'.join(_errs[:4])}")
         return []
+    except Exception as e:
+        _log(f"在线行情获取失败 {company_name}（{market} {code}）: {type(e).__name__}: {str(e)[:80]}")
+        return []
+
+
+def _df_to_quotes(df, days=60, vol_mult=1):
+    """把 akshare 返回的日线 DataFrame（中英文列名均可）统一转成行情字典列表。"""
+    if df is None or getattr(df, "empty", True):
+        return []
+    _cand = {
+        "date": ("日期", "date", "Date", "时间", "trade_date"),
+        "open": ("开盘", "open", "Open"),
+        "high": ("最高", "high", "High"),
+        "low": ("最低", "low", "Low"),
+        "close": ("收盘", "close", "Close"),
+        "volume": ("成交量", "volume", "Volume", "amount", "成交额"),
+    }
+    cols = {str(c) for c in df.columns}
+    pick = {}
+    for k, options in _cand.items():
+        for o in options:
+            if o in cols:
+                pick[k] = o
+                break
+    if "close" not in pick or "date" not in pick:
+        return []
+    _tail = df.tail(int(days))
+    out = []
+    for _, r in _tail.iterrows():
+        try:
+            _d = str(r.get(pick["date"]))[:10]
+            _c = float(r.get(pick["close"]) or 0)
+        except Exception:
+            continue
+        if not _d or _c == 0:
+            continue
+        def _f(key):
+            try:
+                return float(r.get(pick[key]) or 0) if key in pick else _c
+            except Exception:
+                return _c
+        out.append({
+            "date": _d,
+            "open": _f("open") or _c,
+            "high": _f("high") or _c,
+            "low": _f("low") or _c,
+            "close": _c,
+            "volume": (_f("volume") or 0) * vol_mult,
+        })
+    return sorted(out, key=lambda x: x["date"])
 
 
 def _norm_date_inline(v):
