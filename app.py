@@ -2658,17 +2658,17 @@ with col_logs:
 
     # 插入移动过来的智能体决策流面板
     st.divider()
-    st.markdown("### 智能体决策流")
+    st.markdown("### 智能体决策流 / Agent Pipeline")
     for agent in ["Planner", "Research", "Financial", "Policy", "Risk", "Judge", "Report"]:
         key = f"status_{agent}"
         if key not in st.session_state: st.session_state[key] = "idle"
         state = st.session_state[key]
         if state == "idle":
-            st.markdown(f"<span style='color: #64748b;'>⚪ {agent} Agent (空闲)</span>", unsafe_allow_html=True)
+            st.markdown(f"<span style='color: #64748b;'>⚪ {agent} Agent (Idle)</span>", unsafe_allow_html=True)
         elif state == "running":
-            st.markdown(f"<span style='color: #3b82f6; font-weight: bold;'>🔄 {agent} Agent (运行中...)</span>", unsafe_allow_html=True)
+            st.markdown(f"<span style='color: #3b82f6; font-weight: bold;'>🔄 {agent} Agent (Running...)</span>", unsafe_allow_html=True)
         elif state == "success":
-            st.markdown(f"<span style='color: #10b981; font-weight: bold;'>✔ {agent} Agent (就绪)</span>", unsafe_allow_html=True)
+            st.markdown(f"<span style='color: #10b981; font-weight: bold;'>✔ {agent} Agent (Ready)</span>", unsafe_allow_html=True)
 
 def append_log(msg):
     st.session_state['logs_history'].append(msg)
