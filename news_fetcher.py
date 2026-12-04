@@ -269,40 +269,84 @@ def fetch_cctv_news(limit=15):
 
 
 # ---------------------------------------------------------------- 网络搜索
+def _sogou_news_once(keyword, limit=10):
+    """单次搜狗新闻搜索（内部使用）。"""
+    from bs4 import BeautifulSoup
+    params = {"query": keyword, "mode": "1", "sourceid": "inttime"}
+    r = requests.get("https://news.sogou.com/news", params=params,
+                     headers=UA, timeout=18)
+    soup = BeautifulSoup(r.text, "lxml")
+    items = []
+    # 兼容两种页面结构：.news-item 与 .vrwrap
+    nodes = soup.select(".news-item") or soup.select(".vrwrap")
+    for node in nodes[:limit]:
+        h3 = node.select_one("h3 a") or node.select_one("h3")
+        if h3 is None:
+            continue
+        title = h3.get_text(strip=True)
+        link = h3.get("href", "") if h3.has_attr("href") else ""
+        src = node.select_one(".news-from") or node.select_one(".news-source")
+        source = src.get_text(strip=True) if src else "搜狗新闻"
+        summary_node = (node.select_one(".news-summary") or node.select_one(".txt-info")
+                        or node.select_one(".news-detail"))
+        summary = summary_node.get_text(strip=True) if summary_node else ""
+        if link.startswith("/link?") and "url=" in link:
+            import urllib.parse
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
+            if q.get("url"):
+                link = q["url"][0]
+        items.append({"title": title, "date": "", "source": source,
+                      "url": link, "summary": summary[:200]})
+    return items
+
+
 def search_web_news(keyword, limit=10):
-    """搜狗新闻搜索（免费、无需 Key），返回标题/来源/链接/摘要。"""
+    """
+    网络新闻搜索：搜狗新闻（带 2 次重试）→ 失败时回退百度新闻。
+    返回统一结果结构，note 里写明失败原因。
+    """
+    errors = []
+    # 1) 搜狗（重试 2 次，应对偶发网络抖动）
+    for attempt in range(2):
+        try:
+            items = _sogou_news_once(keyword, limit)
+            if items:
+                return _result(True, items, f"搜狗新闻搜索 · {keyword}",
+                               source="搜狗新闻搜索")
+            errors.append("搜狗无结果")
+            break
+        except Exception as e:
+            errors.append(f"搜狗{type(e).__name__}")
+            if attempt == 0:
+                import time
+                time.sleep(1.2)
+
+    # 2) 百度新闻回退
     try:
         from bs4 import BeautifulSoup
-        params = {"query": keyword, "mode": "1", "sourceid": "inttime"}
-        r = requests.get("https://news.sogou.com/news", params=params,
-                         headers=UA, timeout=15)
+        r = requests.get("https://www.baidu.com/s",
+                         params={"tn": "news", "word": keyword, "rtt": "1"},
+                         headers=UA, timeout=18)
         soup = BeautifulSoup(r.text, "lxml")
         items = []
-        # 兼容两种页面结构：.news-item 与 .vrwrap
-        nodes = soup.select(".news-item") or soup.select(".vrwrap")
-        for node in nodes[:limit]:
+        for node in soup.select(".result")[:limit]:
             h3 = node.select_one("h3 a") or node.select_one("h3")
             if h3 is None:
                 continue
             title = h3.get_text(strip=True)
             link = h3.get("href", "") if h3.has_attr("href") else ""
-            src = node.select_one(".news-from") or node.select_one(".news-source")
-            source = src.get_text(strip=True) if src else "搜狗新闻"
-            summary_node = (node.select_one(".news-summary") or node.select_one(".txt-info")
-                            or node.select_one(".news-detail"))
-            summary = summary_node.get_text(strip=True) if summary_node else ""
-            # 搜狗跳转链接 -> 尽量还原真实地址
-            if link.startswith("/link?") and "url=" in link:
-                import urllib.parse
-                q = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)
-                if q.get("url"):
-                    link = q["url"][0]
-            items.append({"title": title, "date": "", "source": source,
+            summ = node.select_one(".c-span-last") or node.select_one(".c-abstract")
+            summary = summ.get_text(strip=True) if summ else ""
+            items.append({"title": title, "date": "", "source": "百度新闻",
                           "url": link, "summary": summary[:200]})
-        return _result(bool(items), items, f"搜狗新闻搜索 · {keyword}"
-                       + ("（无结果）" if not items else ""), source="搜狗新闻搜索")
+        if items:
+            return _result(True, items, f"百度新闻搜索 · {keyword}", source="百度新闻搜索")
+        errors.append("百度无结果")
     except Exception as e:
-        return _result(False, note=f"网络搜索失败: {str(e)[:120]}", source="搜狗新闻搜索")
+        errors.append(f"百度{type(e).__name__}")
+
+    return _result(False, note="网络新闻搜索失败：" + "／".join(errors),
+                   source="搜狗新闻搜索")
 
 
 def _resolve_sogou_link(link):
@@ -391,12 +435,27 @@ def lookup_stock_code(company_name):
 # ---------------------------------------------------------------- 统一入口
 def fetch_news_bundle(company_name="", industry="", keyword="", days=30, limit_each=8):
     """
-    一键获取：个股公告 + 全市场公告(按行业/公司关键词过滤) + 7x24 快讯 + 网络搜索。
-    返回 {"items": [...], "sources": [说明], "ok": True}
+    一键获取多源实时信息（按公司/行业自适应，尽量提高成功率）：
+      A 股公司：个股公告 + 全市场公告 + 7×24快讯 + 搜狗 + 财新/央视
+      港美股公司：跳过 A 股公告源，改用 搜狗 + 7×24 + 财新/央视 + 网络搜索
+      行业：全市场公告 + 7×24 + 搜狗 + 财新/央视
+    返回 {"items","sources","source_status","successful_sources","note"}
     """
     kw = keyword or company_name or industry
     bundle = []
     source_status = []
+
+    # 判断市场（港美股跳过 A 股公告接口）
+    _market = "A"
+    if company_name:
+        try:
+            import global_company_data as _gcd
+            _info = _gcd.lookup_code_any(company_name)
+            if _info:
+                _market = _info.get("market", "A")
+        except Exception:
+            pass
+    _is_a_share = (_market == "A")
 
     def _record(label, result):
         source_status.append({
@@ -410,20 +469,27 @@ def fetch_news_bundle(company_name="", industry="", keyword="", days=30, limit_e
         })
         return result
 
-    # 1) 个股公告（公司模式）
-    if company_name:
+    # 1) 个股公告（仅 A 股；港美股无 A 股公告）
+    if company_name and _is_a_share:
         ann = _record("东方财富·个股公告", fetch_company_announcements(company_name, days=days))
         if ann["items"]:
             bundle += ann["items"]
+    elif company_name:
+        # 港美股：记录为"不适用"，避免显示成失败源
+        source_status.append({
+            "source": f"东方财富·个股公告（{_market}公司不适用A股公告源）",
+            "ok": True, "count": 0, "note": "港美股公司改走网络新闻与官方披露平台",
+            "fetched_at": "", "from_cache": False, "has_citable_url": False,
+        })
 
-    # 2) 全市场公告按关键词过滤（行业模式也能命中公司公告）
-    if industry or company_name:
+    # 2) 全市场公告按关键词过滤（A 股才有）
+    if _is_a_share and (industry or company_name):
         mk = _record("东方财富·全市场公告", fetch_market_announcements(days=1, keyword=kw, limit=limit_each))
         if mk["items"]:
             bundle += mk["items"]
 
-    # 3) 7x24 快讯按关键词过滤
-    flash = _record("东方财富·7×24快讯", fetch_7x24_news(keyword=kw, pages=2, limit=limit_each))
+    # 3) 7×24 快讯按关键词过滤（多页提高命中率）
+    flash = _record("东方财富·7×24快讯", fetch_7x24_news(keyword=kw, pages=3, limit=limit_each))
     if flash["items"]:
         bundle += flash["items"]
 
@@ -432,20 +498,30 @@ def fetch_news_bundle(company_name="", industry="", keyword="", days=30, limit_e
     if web["items"]:
         bundle += web["items"]
 
-    # 5) 兜底：行业关键词的财新/央视新闻（当上面都空时）
-    if not bundle:
-        for fn in (fetch_caixin_news, fetch_cctv_news):
-            r = _record(fn.__name__, fn(limit=limit_each))
+    # 5) 补充：财新 / 央视（关键词未命中或多个源失败时）
+    _need_more = (len(bundle) < 4) or (sum(1 for s in source_status if s["ok"] and s["count"] > 0) < 2)
+    if _need_more:
+        for fn, label in ((fetch_caixin_news, "财新网"),
+                          (fetch_cctv_news, "新闻联播")):
+            r = _record(label, fn(limit=limit_each))
             if r["items"]:
                 bundle += r["items"]
 
-    # Only advertise sources that were actually attempted.  This prevents a
-    # chart/report from implying that an uncalled provider supplied data.
+    # 6) 港美股公司：额外用搜狗搜索公司新闻（提高覆盖）
+    if company_name and not _is_a_share:
+        try:
+            extra = _record("搜狗·公司动态", search_web_news(f"{company_name} 最新消息", limit=limit_each))
+            if extra["items"]:
+                bundle += extra["items"]
+        except Exception:
+            pass
+
     sources = [row["source"] for row in source_status]
     ok_count = sum(1 for item in source_status if item["ok"] and item["count"] > 0)
     normalized = _norm(bundle)[:30]
     return {"ok": bool(normalized), "items": normalized, "sources": sources,
             "source_status": source_status, "successful_sources": ok_count,
+            "market": _market,
             "fetched_at": _retrieved_at(),
             "note": f"实时公开信息；成功返回 {ok_count}/{len(source_status)} 个来源（失败来源不阻断流程）"
                     if normalized else
