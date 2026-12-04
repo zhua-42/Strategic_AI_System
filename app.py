@@ -1090,29 +1090,55 @@ def suggest_gap_sources(gap_item, company_name="", industry="", year="2025"):
 
     # 1) 直达下载页：带关键词的公告/报告检索（点开即见可下载列表）
     direct = []
+    _mkt = None
     try:
-        _kw_enc = kw_entity.replace("行业", "").replace("基准", "").strip() or kw_entity
-        direct.append(("巨潮资讯 · 「%s」公告检索（直达：点开每条即可下载 PDF）" % _kw_enc,
-                       _cninfo_search_url(_kw_enc)))
-        direct.append(("东方财富 · 「%s」资讯检索（直达）" % _kw_enc,
-                       _em_report_url(_kw_enc)))
+        import global_company_data as _gcd
+        _info = _gcd.lookup_code_any(kw_entity) if company_name else None
+        _mkt = _info["market"] if _info else None
+        if _mkt == "HK" and _info:
+            # 港股：港交所披露易（直接可查年报）
+            direct.append((f"港交所披露易 · 「{kw_entity}」公告检索（港股年报/中报 PDF 下载）",
+                           f"https://www.hkexnews.hk/search/titlesearch.xhtml?lang=ZH"))
+            direct.append((f"东方财富 · 港股「{_info['code']}」公司资料", 
+                           f"https://emweb.securities.eastmoney.com/PC_HKF10/pages/home/index.html?code={_info['code']}"))
+        elif _mkt == "US" and _info:
+            # 美股：SEC EDGAR（10-K 年报官方来源）
+            direct.append((f"SEC EDGAR · 「{_info['code']}」公司文件（10-K 年报下载）",
+                           f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={_info['code']}&type=10-K"))
+            direct.append((f"东方财富 · 美股「{_info['code']}」公司资料",
+                           f"https://quote.eastmoney.com/us/{_info['code']}.html"))
+        else:
+            _kw_enc = kw_entity.replace("行业", "").replace("基准", "").strip() or kw_entity
+            direct.append(("巨潮资讯 · 「%s」公告检索（直达：点开每条即可下载 PDF）" % _kw_enc,
+                           _cninfo_search_url(_kw_enc)))
+            direct.append(("东方财富 · 「%s」资讯检索（直达）" % _kw_enc,
+                           _em_report_url(_kw_enc)))
     except Exception:
         pass
 
     # 1.5) 若知道公司代码：尝试用公告接口拿「公告详情页」（页内有 PDF 下载按钮）
     direct_pages = []
     if company_name and gap_type in ("年报", "财务"):
+        # A 股：东财公告详情页
         try:
-            _code = nf.lookup_stock_code(company_name)
-            if _code:
-                _ann = nf.fetch_company_announcements(company_name, stock_code=_code, days=90)
-                for _it in (_ann.get("items") or [])[:3]:
-                    _u = _it.get("url", "")
-                    if _u and _u.startswith("http"):
-                        direct_pages.append({
-                            "title": _it.get("title", "")[:40] + "（公告详情·可下载PDF）",
-                            "url": _u,
-                        })
+            if _mkt in (None, "A"):
+                _code = nf.lookup_stock_code(company_name)
+                if _code:
+                    _ann = nf.fetch_company_announcements(company_name, stock_code=_code, days=90)
+                    for _it in (_ann.get("items") or [])[:3]:
+                        _u = _it.get("url", "")
+                        if _u and _u.startswith("http"):
+                            direct_pages.append({
+                                "title": _it.get("title", "")[:40] + "（公告详情·可下载PDF）",
+                                "url": _u,
+                            })
+        except Exception:
+            pass
+        # 港股/美股：巨潮官方 API 也能查（部分港股在巨潮有披露）
+        try:
+            import cninfo_client as _cnii
+            if _cnii.has_token() and _mkt in ("HK", "US"):
+                pass  # 巨潮主要覆盖 A 股，港美股走上面的官方入口
         except Exception:
             pass
 
@@ -1121,22 +1147,37 @@ def suggest_gap_sources(gap_item, company_name="", industry="", year="2025"):
     if direct:
         official = direct + official
 
-    # 3) 自动搜索
+    # 3) 自动搜索（公司类缺口额外搜索年报 PDF 直链）
     tmpl = _GAP_KEYWORD_TMPL.get(gap_type, _GAP_KEYWORD_TMPL["研报"])
     search_kw = tmpl.format(kw=kw_entity, year=year).strip()
     if company_name and "年报" in tmpl:
-        search_kw = f"{company_name} {year}年年度报告 PDF 下载 巨潮资讯"
-    try:
-        _r = nf.search_web_pages(search_kw, limit=5)
-        search = _r.get("items", []) or []
-        note = _r.get("note", "")
-    except Exception as e:
-        search = []
-        note = f"自动搜索失败: {str(e)[:80]}"
+        search_kw = f"{company_name} {year}年年度报告 PDF 下载"
+    search = []
+    note = ""
+    # 3a) 公司类：用专门年报搜索（能拿 PDF 直链）
+    if company_name and gap_type in ("年报", "财务"):
+        try:
+            import global_company_data as _gcd
+            _ar = _gcd.search_annual_report(company_name)
+            for p in _ar.get("pdfs", [])[:4]:
+                search.append({"title": "📄 " + p["title"], "url": p["url"], "source": "年报PDF"})
+            for p in _ar.get("pages", [])[:4]:
+                search.append({"title": p["title"], "url": p["url"], "source": p.get("source", "")})
+            note = _ar.get("note", "")
+        except Exception as e:
+            note = f"年报搜索异常：{str(e)[:60]}"
+    # 3b) 通用网页搜索兜底
+    if not search:
+        try:
+            _r = nf.search_web_pages(search_kw, limit=5)
+            search = _r.get("items", []) or []
+            note = _r.get("note", "")
+        except Exception as e:
+            note = f"自动搜索失败: {str(e)[:80]}"
     if not search:
         note = "自动搜索暂无结果（网络受限时请使用上方官方入口）"
     return {"official": official, "search": search, "direct_pages": direct_pages,
-            "note": note, "search_kw": search_kw, "type": gap_type}
+            "note": note, "search_kw": search_kw, "type": gap_type, "market": _mkt}
 
 # ============================================================
 # 🌟 真实风险雷达（基于真实财务指标映射，口径透明可溯）🌟
@@ -1266,15 +1307,31 @@ def assess_data_gaps(company_name="", industry_name="", is_company_mode=False, r
             return None, f"实时聚合异常：{str(e)[:60]}"
 
     def _try_live_company(cname):
-        """实时抓取个股财务摘要：成功返回 (data, note)，失败返回 (None, note)。"""
+        """
+        实时抓取个股财务数据（支持 A股/港股/美股）：
+          1) 东财 A 股财务摘要
+          2) 港股/美股财务指标（global_company_data）
+        成功返回 (data, note)，失败返回 (None, note)。
+        """
+        # 1) A 股财务摘要
         try:
             import data_updater as _du
             _r = _du.fetch_company_live(cname)
             if _r and _r.get("roe") is not None:
                 return _r, f"已通过东方财富财务摘要接口实时抓取成功（报告期 {_r.get('data_as_of','')}）"
-            return None, "实时抓取失败：未找到该公司股票代码或财务摘要不可用"
+        except Exception:
+            pass
+        # 2) 港股/美股（京东、腾讯、阿里等非 A 股）
+        try:
+            import global_company_data as _gcd
+            _g = _gcd.fetch_company_any(cname)
+            if _g:
+                _mkt = {"HK": "港股", "US": "美股", "A": "A股"}.get(_g["market"], _g["market"])
+                return _g, (f"已通过东方财富{_mkt}财务指标接口获取成功"
+                            f"（{_g.get('code','')} · 报告期 {_g.get('report_period','')}）")
         except Exception as e:
-            return None, f"实时抓取异常：{str(e)[:60]}"
+            print(f"[gap] 港美股抓取异常: {e}")
+        return None, "实时抓取失败：A股/港股/美股财务接口均不可用或未找到该公司"
 
     def _try_search_verify(kw):
         """网络搜索验证资料可得性。返回 (bool, note)。"""
@@ -1297,23 +1354,37 @@ def assess_data_gaps(company_name="", industry_name="", is_company_mode=False, r
             gaps.append({"item": f"{company_name} 财务指标（ROE/利润率/周转/乘数）", "status": "ok",
                           "reason": "已从本地财务数据库/456行业数据导入锁定（最新报告期）", "suggest": ""})
         else:
-            # 二级：实时抓取
+            # 二级：实时抓取（A股 → 港股 → 美股）
             _live, _live_note = _try_live_company(company_name)
             if _live:
                 gaps.append({"item": f"{company_name} 财务指标", "status": "ok",
                               "reason": _live_note + "；ROE/毛利率/净利率/EPS 已实时获取",
                               "suggest": ""})
             else:
-                # 三级：网络搜索验证
-                _ok, _snote = _try_search_verify(f"{company_name} 年报 PDF 下载 巨潮资讯")
-                if _ok:
-                    gaps.append({"item": f"{company_name} 财务指标", "status": "partial",
-                                  "reason": f"本地库暂无该公司；{_live_note}；{_snote}（年报可在巨潮资讯网下载）",
-                                  "suggest": "下载年报后上传，或直接上传财务数据表（XLSX/CSV）自动解析入库"})
-                else:
-                    gaps.append({"item": f"{company_name} 财务指标", "status": "missing",
-                                  "reason": f"已尝试：本地数据库、东方财富财务摘要实时接口、网络检索（均未取得）；{_snote}",
-                                  "suggest": "请上传年报 PDF 或财务数据表（XLSX/CSV），系统将自动解析入库"})
+                # 三级：**自动搜索年报 PDF**（不只验证可得性，直接给出可下载链接）
+                _pdf_found = 0
+                _pdf_note = ""
+                try:
+                    import global_company_data as _gcd
+                    _sr = _gcd.search_annual_report(company_name)
+                    _pdf_found = len(_sr.get("pdfs", []))
+                    _pdf_note = _sr.get("note", "")
+                    if _pdf_found or _sr.get("pages"):
+                        gaps.append({"item": f"{company_name} 财务指标", "status": "partial",
+                                      "reason": (f"本地库暂无该公司；{_live_note}；"
+                                                 f"已自动网络搜索到 {_pdf_found} 个年报 PDF / "
+                                                 f"{len(_sr.get('pages', []))} 个相关页面（见下方链接）"),
+                                      "suggest": "点击下方链接下载年报后上传，系统自动解析入库"})
+                    else:
+                        gaps.append({"item": f"{company_name} 财务指标", "status": "missing",
+                                      "reason": f"已尝试：本地数据库、A股/港股/美股财务接口、网络搜索（均未取得）；{_pdf_note}",
+                                      "suggest": "请上传年报 PDF 或财务数据表（XLSX/CSV），系统将自动解析入库"})
+                except Exception as _se:
+                    _ok, _snote = _try_search_verify(f"{company_name} 年报 PDF")
+                    gaps.append({"item": f"{company_name} 财务指标",
+                                  "status": "partial" if _ok else "missing",
+                                  "reason": f"本地库暂无；{_live_note}；网络检索：{_snote}",
+                                  "suggest": "下载年报后上传，或上传财务数据表自动解析入库"})
         gaps.append({"item": "同行业可比公司数据", "status": "partial",
                       "reason": "行业基准为全市场聚合（样本数≥3），可比公司清单未单独维护",
                       "suggest": "可选：上传可比公司对照表以获得更强基准"})
@@ -1340,9 +1411,27 @@ def assess_data_gaps(company_name="", industry_name="", is_company_mode=False, r
                     gaps.append({"item": f"{industry_name} 行业基准数据", "status": "missing",
                                   "reason": f"已尝试：本地行业库、东方财富业绩报表实时聚合、网络检索（均未取得）；{_snote}",
                                   "suggest": "请上传行业研报 PDF 或行业数据表"})
-        gaps.append({"item": "行业市场规模与增速", "status": "partial",
-                      "reason": "规模/增速为估算口径（市场公开区间）；系统已自动检索研报链接供获取权威口径",
-                      "suggest": "上传行业研究机构报告可替换为权威口径（见下方自动获取链接）"})
+        # 行业市场规模与增速：实际网络检索（有结果则标 ok/partial）
+        _mkt_ok = False
+        _mkt_note = ""
+        _mkt_links = 0
+        try:
+            import global_company_data as _gcd
+            _sr = _gcd.search_industry_info(industry_name)
+            _mkt_links = len(_sr.get("items", []))
+            _mkt_note = _sr.get("note", "")
+            _mkt_ok = _mkt_links > 0
+        except Exception as _ie:
+            _mkt_note = f"检索异常：{str(_ie)[:50]}"
+        if _mkt_ok:
+            gaps.append({"item": "行业市场规模与增速", "status": "partial",
+                          "reason": f"系统已自动网络检索到 {_mkt_links} 条行业规模/增速信息（见下方链接）；"
+                                    "估算口径与检索结果可交叉参考",
+                          "suggest": "下载行业研报后上传可替换为权威口径"})
+        else:
+            gaps.append({"item": "行业市场规模与增速", "status": "partial",
+                          "reason": f"规模/增速为估算口径（公开区间）；网络检索未命中（{_mkt_note}）",
+                          "suggest": "上传行业研究机构报告可替换为权威口径"})
         gaps.append({"item": "政策与风险数据", "status": "partial",
                       "reason": "政策库仅覆盖部分行业；系统已自动检索政策原文链接（见下方自动获取链接）",
                       "suggest": "上传政策原文/风险事件清单（PDF/TXT）即可入库"})
@@ -2027,6 +2116,46 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
                 "pain_point": "数据来源：巨潮官方API·业绩快报（净利润/总资产/ROE/EPS 为官方值）",
             }
             log_callback(f"🌐 [CNINFO] 本地库无该公司，已用巨潮业绩快报补位（ROE={company_data['roe']}%）")
+        # 若仍无（港股/美股/未上市），尝试全球市场数据（东财港股/美股财务指标）
+        if company_data is None:
+            try:
+                import global_company_data as _gcd
+                _g = _gcd.fetch_company_any(company_name)
+                if _g:
+                    _mkt_cn = {"HK": "港股", "US": "美股", "A": "A股"}.get(_g["market"], _g["market"])
+                    company_data = {
+                        "name": _g.get("name") or company_name,
+                        "industry": aligned_industry,
+                        "year": _g.get("report_period", period),
+                        "roe": _g.get("roe") or 0.0,
+                        "margin": _g.get("net_margin") or 0.0,
+                        "turnover": 0.0, "multiplier": 1.5, "cash": 0.0,
+                        "gross_margin": _g.get("gross_margin") or 0.0,
+                        "eps": _g.get("eps") or 0.0,
+                        "net_profit": _g.get("net_profit") or 0,
+                        "total_assets": 0.0, "total_liability": 0.0,
+                        "pain_point": (f"数据来源：{_g.get('source','')}（{_mkt_cn} "
+                                       f"{_g.get('code','')}，报告期 {_g.get('report_period','')}）"),
+                    }
+                    log_callback(f"🌐 [Global] 已通过{_mkt_cn}财务接口获取【{company_name}】"
+                                 f"（{_g.get('code','')}）ROE={_g.get('roe')}% 毛利率={_g.get('gross_margin')}")
+                    # 港股/美股公司也生成"年报搜索"上下文
+                    try:
+                        _ar = _gcd.search_annual_report(company_name)
+                        if _ar.get("text") or _ar.get("pdfs"):
+                            _ar_lines = ["【网络搜索到的公司信息（自动检索）】"]
+                            for p in _ar.get("pdfs", [])[:3]:
+                                _ar_lines.append(f"  • 年报PDF：{p['title']} {p['url']}")
+                            for p in _ar.get("pages", [])[:3]:
+                                _ar_lines.append(f"  • 相关页面：{p['title']} {p['url']}")
+                            if _ar.get("text"):
+                                _ar_lines.append("  正文摘录：" + _ar["text"][:800])
+                            cninfo_ctx = {"text": "\n".join(_ar_lines),
+                                          "sections": ["web_search"], "ok": True}
+                    except Exception:
+                        pass
+            except Exception as _ge:
+                print(f"[Global] 港美股数据获取异常: {_ge}")
 
     # 杜邦分析 + 财务质量审计提示词 (Financial Agent)
     if company_data:
