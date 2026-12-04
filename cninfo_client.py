@@ -50,6 +50,14 @@ ENDPOINTS = {
     "income_statement": ("/stock/p_stock2301", "个股报告期利润表", "vip"),
     "balance_sheet": ("/stock/p_stock2300", "个股报告期资产负债表", "vip"),
     "company_profile": ("/stock/p_stock2110", "公司概况", "vip"),
+    # ---------- 港股（同一平台 hk/* 分组，非 A 股接口） ----------
+    "hk_profile": ("/hk/p_hk4001", "港股公司概况", "free"),
+    "hk_indicators": ("/hk/p_hk4025", "港股重要指标表(非银行)", "free"),
+    "hk_dividend": ("/hk/p_hk4018", "港股分红派息表", "free"),
+    "hk_income": ("/hk/p_hk4024", "港股综合损益表(非银行)", "free"),
+    "hk_balance": ("/hk/p_hk4023", "港股资产负债表(非银行)", "free"),
+    "hk_cashflow": ("/hk/p_hk4019", "港股现金流量表(通用)", "free"),
+    "hk_indicators_bank": ("/hk/p_hk4022", "港股重要指标表(银行)", "free"),
 }
 
 # 业绩快报字段映射（已用平安银行 2018 年报数据校验）
@@ -237,6 +245,17 @@ def _map(row, mapping):
     return out
 
 
+def _map_strict(row, mapping, keep=("SECCODE", "SECNAME")):
+    """只保留映射表内的字段（港股接口字段很多，避免 prompt 里塞满无关编码）。"""
+    out = {}
+    for k, v in (row or {}).items():
+        if k in mapping:
+            out[mapping[k]] = v
+        elif k in keep:
+            out["股票代码" if k == "SECCODE" else "公司简称"] = v
+    return out
+
+
 def fetch_performance_express(company_code):
     """业绩快报（已映射中文字段）。"""
     recs = call("performance_express", {"scode": str(company_code)})
@@ -349,6 +368,244 @@ def build_cninfo_context(company_code, company_name=""):
         for row in notices[:10]:
             parts.append(f"  • {row.get('公告日期','')} {row.get('公告标题','')} | PDF: {row.get('PDF链接','')}")
         sections.append("notice_basic")
+
+    text = "\n".join(parts)
+    return {"text": text, "sections": sections, "ok": bool(text)}
+
+
+# ================================================================
+# 港股官方数据（hk/p_hk40xx 分组，同一 access_token 即可调用）
+# ================================================================
+# 港股公司概况字段（hk/p_hk4001）
+HK_PROFILE_FIELDS = {
+    "SECNAME": "公司简称",
+    "F002V": "主要股东",
+    "F004V": "董事会成员",
+    "F006V": "公司秘书",
+    "F008V": "主要往来银行",
+    "F010V": "律师",
+    "F012V": "合资格会计师",
+    "F013V": "公司网址",
+    "F015V": "电话号码",
+    "F017V": "公司分类",
+    "F018V": "行业分类",
+    "F019V": "币种",
+    "F027V": "相关上市公司",
+}
+# 港股分红派息字段（hk/p_hk4018）
+HK_DIV_FIELDS = {
+    "F001D": "公告日期",
+    "F002D": "分红年度",
+    "F003V": "事项类型",
+    "F004V": "事项",
+    "F005D": "股权登记日",
+    "F006D": "除净日",
+    "F009D": "股息应付日期",
+    "F010N": "派息金额",
+    "F011V": "派息币种",
+    "F013N": "派息金额(港元)",
+    "F055V": "分红方案",
+}
+# 港股重要指标表字段（hk/p_hk4025，非银行口径；已用腾讯控股实测校验）
+# 注意：银行口径（hk/p_hk4022）字段含义不同，不可复用本映射。
+HK_IND_FIELDS = {
+    "SECNAME": "公司简称",
+    "F001V": "报表类别",
+    "F002V": "币种编码",
+    "F003V": "币种",
+    "F005N": "每股基本盈利(港元)",
+    "F006N": "每股摊薄盈利(港元)",
+    "F007N": "总资产",
+    "F008N": "非流动资产",
+    "F009N": "流动资产",
+    "F010N": "流动负债",
+    "F011N": "非流动负债",
+    "F012N": "总债项",
+    "F014N": "股东权益",
+    "F015N": "股本",
+    "F017N": "营业额",
+    "F018N": "经营溢利",
+    "F020N": "融资成本",
+    "F021N": "应占联营公司溢利",
+    "F022N": "除税前经营溢利",
+    "F023N": "税项",
+    "F024N": "除税后经营溢利",
+    "F025N": "少数股东损益",
+    "F026N": "股东应占溢利(调整后)",
+    "F028N": "股息总额",
+    "F029N": "扣非后溢利",
+    "F030N": "经营活动现金流量",
+    "F031N": "投资活动现金流量",
+    "F032N": "融资活动现金流量",
+    "F033N": "现金流量净额",
+    "F036N": "年末现金",
+    "F037N": "毛利率(%)",
+    "F038N": "税前利润率(%)",
+    "F039N": "销售净利率(%)",
+    "F040N": "产权比率",
+    "F041N": "资产报酬率(%)",
+    "F042N": "权益报酬率ROE(%)",
+    "F043N": "流动比率",
+    "F044N": "速动比率",
+    "F046N": "资产负债率(%)",
+    "F049N": "总资产周转率",
+    "F051N": "应收账款周转率",
+    "F052N": "存货周转率",
+    "F053N": "EBIT",
+    "F055N": "EBITDA",
+    "F056N": "息税折旧前利润率(%)",
+    "F057N": "息税折旧摊销前利润率(%)",
+    "F060N": "管理费用比例(%)",
+    "F067N": "经营现金净流量/净利润",
+    "F069N": "股东权益合计",
+    "F071N": "毛利润",
+    "F072V": "核数师意见",
+    "F073N": "平均股东权益回报率(%)",
+    "F074N": "平均资产回报率(%)",
+    "F083N": "利息保障倍数",
+    "F090N": "总资产增长率(%)",
+    "F092N": "营业收入增长率(%)",
+    "F093N": "净利润增长率(%)",
+    "DECLAREDATE": "公布日期",
+    "STARTDATE": "起始日期",
+    "ENDDATE": "截止日期",
+}
+
+
+def _hk_call(key, code):
+    """港股接口调用（hk 分组 502 空响应较常见，加重试；scode 统一 5 位）。"""
+    scode = str(code).strip().zfill(5) if str(code).strip().isdigit() else str(code).strip()
+    return call(key, {"scode": scode}, retries=3)
+
+
+def fetch_hk_profile(company_code):
+    """港股公司概况（行业分类/主要股东/董事会/网址）。"""
+    recs = _hk_call("hk_profile", company_code)
+    if not recs:
+        return None
+    return _map_strict(recs[0], HK_PROFILE_FIELDS)
+
+
+def fetch_hk_indicators(company_code, limit=6):
+    """
+    港股重要指标（非银行口径）。返回按截止日期倒序的映射记录。
+    银行股该接口返回空，由调用方降级到东财港股财务接口。
+    """
+    recs = _hk_call("hk_indicators", company_code)
+    if not recs:
+        return []
+    mapped = [_map_strict(r, HK_IND_FIELDS) for r in recs]
+    mapped.sort(key=lambda x: str(x.get("截止日期", "")), reverse=True)
+    return mapped[:limit]
+
+
+def fetch_hk_dividend(company_code, limit=8):
+    """港股分红派息（按公告日期倒序，优先保留真正有派息金额的期次）。"""
+    recs = _hk_call("hk_dividend", company_code)
+    if not recs:
+        return []
+    mapped = [_map_strict(r, HK_DIV_FIELDS) for r in recs]
+    mapped.sort(key=lambda x: str(x.get("公告日期", "")), reverse=True)
+
+    def _has_pay(x):
+        for k in ("派息金额", "派息金额(港元)"):
+            try:
+                if float(x.get(k) or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return bool(x.get("分红方案"))
+
+    paid = [x for x in mapped if _has_pay(x)]
+    return (paid or mapped)[:limit]
+
+
+def _pick_annual(rows):
+    """优先取"年报"口径（含完整资产负债项目），否则取最新一期。
+    注意"半年报"里也含"年报"二字，必须排除半年/季度口径。"""
+    for r in rows:
+        kind = str(r.get("报表类别", ""))
+        if ("年度报告" in kind or "年报" in kind) and "半年" not in kind and "季" not in kind:
+            return r
+    return rows[0] if rows else None
+
+
+def fetch_hk_financials(company_code):
+    """
+    港股官方财务摘要 → 供研报使用的标准指标字典。
+    返回 {"name","code","roe","margin","gross_margin","eps","net_profit","revenue",
+          "total_assets","equity","debt_ratio","period","cash_flow","source"} 或 None
+    """
+    rows = fetch_hk_indicators(company_code, limit=12)
+    if not rows:
+        return None
+    r = _pick_annual(rows) or {}
+
+    def _f(key):
+        try:
+            v = r.get(key)
+            return float(v) if v not in (None, "") else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    # 净利润：优先"股东应占溢利(调整后)"，其次"扣非后溢利"
+    net_profit = _f("股东应占溢利(调整后)") or _f("扣非后溢利")
+    return {
+        "name": r.get("公司简称", ""),
+        "code": str(company_code).zfill(5) if str(company_code).isdigit() else str(company_code),
+        "roe": _f("权益报酬率ROE(%)") or _f("平均股东权益回报率(%)"),
+        "margin": _f("销售净利率(%)"),
+        "gross_margin": _f("毛利率(%)"),
+        "eps": _f("每股基本盈利(港元)"),
+        "net_profit": net_profit,
+        "revenue": _f("营业额"),
+        "total_assets": _f("总资产"),
+        "equity": _f("股东权益") or _f("股东权益合计"),
+        "debt_ratio": _f("资产负债率(%)"),
+        "op_cash_flow": _f("经营活动现金流量"),
+        "period": str(r.get("截止日期", "") or r.get("ENDDATE", "")),
+        "report_kind": r.get("报表类别", ""),
+        "currency": r.get("币种", ""),
+        "auditor_note": r.get("核数师意见", ""),
+        "source": "巨潮官方API·港股重要指标表(p_hk4025)",
+    }
+
+
+def build_hk_cninfo_context(company_code, company_name=""):
+    """汇总港股官方数据为可注入研报 prompt 的文本。"""
+    if not _read_token():
+        return {"text": "", "sections": [], "ok": False}
+    parts, sections = [], []
+    label = company_name or ""
+
+    prof = fetch_hk_profile(company_code)
+    if prof:
+        kv = "；".join(f"{k}={v}" for k, v in prof.items() if v not in (None, ""))
+        parts.append(f"【港股公司概况（巨潮官方）】{label} {kv}".strip())
+        sections.append("hk_profile")
+
+    rows = fetch_hk_indicators(company_code, limit=6)
+    if rows:
+        parts.append(f"【港股财务与经营指标（巨潮官方，共 {len(rows)} 期，倒序）】")
+        for r in rows:
+            head = f"{r.get('截止日期','')} {r.get('报表类别','')}（{r.get('币种','')}）"
+            kv = "；".join(f"{k}={v}" for k, v in r.items()
+                          if v not in (None, "") and k in (
+                              "毛利率(%)", "销售净利率(%)", "权益报酬率ROE(%)",
+                              "每股基本盈利(港元)", "营业额", "经营溢利",
+                              "股东应占溢利(调整后)", "总资产", "股东权益",
+                              "资产负债率(%)", "总资产周转率", "经营活动现金流量",
+                              "利息保障倍数", "核数师意见"))
+            parts.append(f"  • {head}：{kv}")
+        sections.append("hk_indicators")
+
+    div = fetch_hk_dividend(company_code, limit=5)
+    if div:
+        parts.append("【港股分红派息（巨潮官方，最近 5 期）】")
+        for row in div:
+            kv = "；".join(f"{k}={v}" for k, v in row.items() if v not in (None, ""))
+            parts.append("  • " + kv)
+        sections.append("hk_dividend")
 
     text = "\n".join(parts)
     return {"text": text, "sections": sections, "ok": bool(text)}
