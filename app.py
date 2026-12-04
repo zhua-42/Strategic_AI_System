@@ -1735,6 +1735,10 @@ with st.sidebar:
     with st.expander("🌐 巨潮官方数据源（优先）", expanded=False):
         st.caption(cnii.status_markdown())
         _cn_status = cnii.config_status()
+        if _cn_status.get("token_expired"):
+            st.error("⚠️ access_token 已过期（resultcode 405）。请到 webapi.cninfo.com.cn "
+                     "重新获取后在 Streamlit Secrets 更新 `CNINFO_ACCESS_TOKEN`。"
+                     "过期期间系统自动降级为东财/本地数据，不影响出报告。")
         if _cn_status.get("token_configured"):
             st.caption(f"✅ 可用接口：业绩快报 / 公告（含 PDF 直链）/ 分红转增 / "
                        f"主营业务收入分布 / 最新报告期（共 {len(_cn_status.get('free_ok', []))} 个）")
@@ -1745,6 +1749,9 @@ with st.sidebar:
             st.caption("已接入接口：业绩快报 / 公告（含 PDF 直链）/ 分红转增 / "
                        "主营业务收入行业分布 / 最新报告日期。"
                        "配置 `CNINFO_ACCESS_TOKEN` 后研报数据优先取自巨潮官方 API。")
+        st.caption("📚 覆盖范围：**A 股全市场**（沪/深/北交所）——这是本站当前接入的接口。"
+                   "同一平台另有港股 `hk/p_hk40xx`、港股公告 `info/p_info3013`、海外/中概股 `oversea/*` 接口"
+                   "（需单独开通权限），港美股公司目前走东财港美股接口 + 官方披露平台。")
 
     # ===== 存储健康状态（解决 Streamlit 托管环境存储问题） =====
     _stor = stor.storage_status()
@@ -2066,11 +2073,20 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
     company_data = None
     cninfo_ctx = {"text": "", "sections": [], "ok": False}
     if company_name:
-        # 🌐 巨潮官方 API 优先（配置 CNINFO_ACCESS_TOKEN 后启用）
+        # 🌐 巨潮官方 API 优先（仅覆盖 A 股；港美股走东财港美股接口）
         cninfo_data = None
+        _mkt_info = None
         try:
-            if cnii.has_token():
-                _code = rdl._get_stock_code(company_name)
+            _mkt_info = rdl._get_stock_code_info(company_name)
+        except Exception:
+            pass
+        _is_a_share = bool(_mkt_info and _mkt_info.get("market") == "A")
+        if _mkt_info and not _is_a_share:
+            log_callback(f"🌐 [CNINFO] 「{company_name}」为{_mkt_info.get('market')}市场公司"
+                         f"（{_mkt_info.get('code')}），巨潮仅覆盖A股，改走东财港美股接口")
+        try:
+            if cnii.has_token() and _is_a_share:
+                _code = _mkt_info.get("code", "")
                 if _code:
                     # 汇总巨潮官方数据（业绩快报/主营构成/分红/公告）
                     cninfo_ctx = cnii.build_cninfo_context(_code, company_name)
@@ -2096,7 +2112,11 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
                         except Exception as _pe:
                             print(f"[CNINFO] 业绩快报表解析失败: {_pe}")
                     if not cninfo_ctx.get("ok") and not cninfo_data:
-                        log_callback("🌐 [CNINFO] 巨潮 API 未返回数据，降级为本地库/东财接口")
+                        if cnii.token_expired():
+                            log_callback("🌐 [CNINFO] 巨潮 access_token 已过期（405 token过期）→ "
+                                         "已自动降级为东财/本地数据。请到 webapi.cninfo.com.cn 重新获取 token 并更新 Secrets。")
+                        else:
+                            log_callback("🌐 [CNINFO] 巨潮 API 未返回数据（该股可能无快报/网络受限），降级为本地库/东财接口")
             else:
                 log_callback("🌐 [CNINFO] 未配置巨潮 access_token，使用东财/本地数据源（可在 Secrets 配置 CNINFO_ACCESS_TOKEN 启用）")
         except Exception as _cn_err:
@@ -3178,7 +3198,13 @@ with col_main:
                     fig_3d.update_layout(
                         height=500,
                         margin=dict(l=0, r=0, b=0, t=10),
+                        # 保持用户鼠标旋转后的视角：Streamlit 每次 rerun 会重绘图表，
+                        # 若不设置 uirevision，camera 会被重置回初始视角（看起来像"锁在中间"）
+                        uirevision="industry_chain_3d_keep",
                         scene=dict(
+                            # dragmode="orbit" 才是自由旋转；默认 "turntable" 只能绕竖直轴转，
+                            # 视角会一直围着中心点打转，无法上下翻转
+                            dragmode="orbit",
                             xaxis=dict(
                                 title=dict(text="环节推进（上游 → 下游）", font=dict(size=12, color="#1e3a8a")),
                                 tickmode="array", tickvals=_x_ticks, ticktext=_x_labels,
@@ -3194,10 +3220,13 @@ with col_main:
                                 tickfont=dict(size=10, color="#334155"), showgrid=True, zeroline=True,
                             ),
                             camera=dict(eye=dict(x=1.4, y=1.2, z=0.9)),
+                            aspectmode="cube",
                         ),
                         hoverlabel=dict(font=dict(size=12, color="#1e293b"), bgcolor="#f8fafc", bordercolor="#cbd5e1"),
                     )
                     render_plotly_chart(fig_3d, use_container_width=True, key="industry_3d_chain_chart")
+                    st.caption("🖱️ 鼠标操作：**左键拖拽＝自由旋转（上下左右皆可）**｜滚轮＝缩放｜右键拖拽＝平移｜双击＝复位。"
+                               "旋转后的视角会保留，不会被页面刷新重置。")
                     st.caption("📐 坐标含义：**X 轴**＝产业链环节推进（上游→下游）｜**Y 轴**＝阶段层级（上游1.5 → 服务-1.5）｜"
                                "**Z 轴**＝环节利润率中值(%)。缺失利润率显示为 0，并在数据质量中标注。")
                     st.caption("📚 数据来源：产业链节点 source 字段（公开资料/用户上传/数据库）；实时动态来自已返回的公开新闻源。")
@@ -3383,8 +3412,28 @@ with col_main:
                 st.write(f"#### 📰 最新新闻与公告（实时抓取 · {data.get('news_note', '')}）")
                 st.caption("来源：东方财富公告大全 / 全市场公告 / 7×24快讯 / 搜狗新闻 / 财新网（无需付费 API）")
                 if data.get("news_source_status"):
-                    with st.expander("查看各数据源成功状态", expanded=False):
-                        st.dataframe(pd.DataFrame(data.get("news_source_status", [])), use_container_width=True)
+                    _nss = data.get("news_source_status") or []
+                    _ok_cnt = sum(1 for _x in _nss if _x.get("ok"))
+                    _bad = [str(_x.get("source", "?")) for _x in _nss
+                            if not _x.get("ok") and "跳过" not in str(_x.get("note", ""))]
+                    with st.expander(f"各数据源抓取明细（成功 {_ok_cnt}/{len(_nss)}）"
+                                     + (f" · 失败：{'、'.join(_bad[:4])}" if _bad else " · 全部正常"),
+                                     expanded=False):
+                        _rows = []
+                        for _x in _nss:
+                            _ok = _x.get("ok")
+                            _note = str(_x.get("note", "") or "")
+                            _icon = "✅" if _ok else ("➖" if "跳过" in _note else "❌")
+                            _rows.append({
+                                "状态": _icon,
+                                "数据源": _x.get("source", "?"),
+                                "条数": _x.get("count", 0),
+                                "说明": _note or ("抓取成功" if _ok else "抓取失败（网络或反爬限制）"),
+                            })
+                        st.dataframe(pd.DataFrame(_rows), use_container_width=True, hide_index=True)
+                        if _ok_cnt < 2:
+                            st.warning("多数新闻源不可用：云端网络偶发拦截（搜狗/东财反爬）。"
+                                       "系统已自动降级为「官方公告 + 可用新闻源」，报告主体不受影响。")
                 # 来源分布图
                 _src_counter = {}
                 for _n in _news_list:
