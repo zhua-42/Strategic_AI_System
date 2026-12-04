@@ -90,7 +90,8 @@ BIZ_FIELDS = {
     "F008D": "截止日期",
 }
 
-_STATUS = {"checked": False, "token": "", "free_ok": [], "vip_blocked": [], "note": ""}
+_STATUS = {"checked": False, "token": "", "free_ok": [], "vip_blocked": [], "note": "",
+           "token_expired": False, "last_code": None, "last_msg": ""}
 
 
 # ---------------------------------------------------------------- 凭证
@@ -149,12 +150,20 @@ def call(endpoint_key, params=None, timeout=25, retries=2):
                 return None
             data = r.json()
             code = data.get("resultcode")
+            _STATUS["last_code"] = code
+            _STATUS["last_msg"] = str(data.get("resultmsg") or "")
             if code == 200:
                 recs = data.get("records") or []
                 return recs if isinstance(recs, list) else None
             if code in (415, 416):
                 return None   # 未购买/VIP：静默跳过
-            print(f"[cninfo] {name} 返回 {code}: {str(data.get('resultmsg'))[:50]}")
+            if code == 405 or "过期" in _STATUS["last_msg"]:
+                # access_token 过期（巨潮/深证信 token 有效期通常很短，需在官网重新获取）
+                _STATUS["token_expired"] = True
+                print(f"[cninfo] {name} token过期（405）：请在 webapi.cninfo.com.cn 重新获取 access_token "
+                      f"并更新 CNINFO_ACCESS_TOKEN")
+                return None
+            print(f"[cninfo] {name} 返回 {code}: {_STATUS['last_msg'][:50]}")
             return None
         except Exception as e:
             if attempt < retries:
@@ -170,18 +179,26 @@ def config_status(force=False):
         return {"token_configured": bool(_STATUS["token"]),
                 "free_ok": _STATUS["free_ok"],
                 "vip_blocked": _STATUS["vip_blocked"],
+                "token_expired": _STATUS.get("token_expired", False),
                 "note": _STATUS["note"]}
     tok = _read_token()
     if not tok:
         note = ("未配置 CNINFO_ACCESS_TOKEN（巨潮/深证信官方 access_token）："
                 "配置后研报数据将优先取自巨潮官方 API。")
         _STATUS.update({"checked": True, "token": "", "free_ok": [],
-                        "vip_blocked": [], "note": note})
-        return {"token_configured": False, "free_ok": [], "vip_blocked": [], "note": note}
+                        "vip_blocked": [], "token_expired": False, "note": note})
+        return {"token_configured": False, "free_ok": [], "vip_blocked": [],
+                "token_expired": False, "note": note}
+    _STATUS["token_expired"] = False
     test = call("latest_report_date", {"scode": "000001"})
     if test:
         free_ok = [k for k, v in ENDPOINTS.items() if v[2] == "free"]
         note = f"巨潮官方 API 已启用（{len(free_ok)} 个免费接口可用）"
+    elif _STATUS.get("token_expired"):
+        free_ok = []
+        note = ("巨潮 API token 已过期（resultcode 405 / token过期）。"
+                "请到 webapi.cninfo.com.cn 个人中心重新获取 access_token，"
+                "更新 Streamlit Secrets 的 CNINFO_ACCESS_TOKEN；期间系统自动降级为免费数据源，不影响出报告。")
     else:
         free_ok = []
         note = "巨潮 API 已配置 token，但调用失败（网络受限或 token 过期）"
@@ -190,15 +207,24 @@ def config_status(force=False):
     _STATUS.update({"checked": True, "token": tok, "free_ok": free_ok,
                     "vip_blocked": vip_blocked, "note": note})
     return {"token_configured": True, "free_ok": free_ok,
-            "vip_blocked": vip_blocked, "note": note}
+            "vip_blocked": vip_blocked,
+            "token_expired": _STATUS.get("token_expired", False), "note": note}
+
+
+def token_expired():
+    """最近一次调用是否因 token 过期（405）失败。"""
+    return bool(_STATUS.get("token_expired"))
 
 
 def status_markdown():
     st = config_status()
     if not st["token_configured"]:
         return f"ℹ️ {st['note']}"
+    if st.get("token_expired"):
+        return f"⚠️ {st['note']}"
     if st["free_ok"]:
-        return f"✅ 巨潮官方 API 已启用：{st['note']}（VIP 接口 {len(st['vip_blocked'])} 个无权限，自动跳过）"
+        return (f"✅ 巨潮官方 API 已启用：{st['note']}"
+                f"（覆盖 A 股全市场；VIP 接口 {len(st['vip_blocked'])} 个无权限，自动跳过）")
     return f"⚠️ {st['note']}"
 
 
