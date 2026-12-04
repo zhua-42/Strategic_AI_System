@@ -3422,12 +3422,18 @@ with col_main:
                         _rows = []
                         for _x in _nss:
                             _ok = _x.get("ok")
+                            _cnt = _x.get("count", 0) or 0
                             _note = str(_x.get("note", "") or "")
-                            _icon = "✅" if _ok else ("➖" if "跳过" in _note else "❌")
+                            if _ok and _cnt:
+                                _icon = "✅"
+                            elif _ok:
+                                _icon = "➖"   # 接口正常但不适用该市场/无结果
+                            else:
+                                _icon = "❌"
                             _rows.append({
                                 "状态": _icon,
                                 "数据源": _x.get("source", "?"),
-                                "条数": _x.get("count", 0),
+                                "条数": _cnt,
                                 "说明": _note or ("抓取成功" if _ok else "抓取失败（网络或反爬限制）"),
                             })
                         st.dataframe(pd.DataFrame(_rows), use_container_width=True, hide_index=True)
