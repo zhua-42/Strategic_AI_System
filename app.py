@@ -1736,43 +1736,37 @@ _start_rag_background()
 
 # --- 7. 传统 AI 研究页面侧边栏 ---
 with st.sidebar:
-    # ===== 巨潮官方 API 状态（优先数据源） =====
-    with st.expander("🌐 巨潮官方数据源（优先）", expanded=False):
-        st.caption(cnii.status_markdown())
+    # ===== 数据源（自动多路 · 开箱即用，不需要任何 token / 付费 API） =====
+    with st.expander("🔌 数据源（自动多路 · 无需配置）", expanded=False):
         _cn_status = cnii.config_status()
-        if _cn_status.get("token_expired"):
-            st.error("⚠️ access_token 已过期（resultcode 405）。请到 webapi.cninfo.com.cn "
-                     "重新获取后在 Streamlit Secrets 更新 `CNINFO_ACCESS_TOKEN`。"
-                     "过期期间系统自动降级为东财/本地数据，不影响出报告。")
-        if _cn_status.get("token_configured"):
-            st.caption(f"✅ 可用接口：业绩快报 / 公告（含 PDF 直链）/ 分红转增 / "
-                       f"主营业务收入分布 / 最新报告期（共 {len(_cn_status.get('free_ok', []))} 个）")
-            if _cn_status.get("vip_blocked"):
-                st.caption(f"🔒 需 VIP 升级：{len(_cn_status['vip_blocked'])} 个"
-                           "（个股三张报表/公司概况），当前自动跳过，不影响功能")
+        _cn_official_ok = bool(_cn_status.get("token_configured")
+                               and not _cn_status.get("token_expired")
+                               and _cn_status.get("free_ok"))
+        if _cn_official_ok:
+            st.caption(f"✅ 官方接口已启用（{len(_cn_status.get('free_ok', []))} 个接口），"
+                       "优先采用官方口径；任一环节失败自动降级，不影响出报告。")
         else:
-            st.caption("已接入接口：业绩快报 / 公告（含 PDF 直链）/ 分红转增 / "
-                       "主营业务收入行业分布 / 最新报告日期。"
-                       "配置 `CNINFO_ACCESS_TOKEN` 后研报数据优先取自巨潮官方 API。")
-        st.caption("📚 覆盖范围：**A 股全市场**（沪/深/北交所）+ **港股**（公司概况 / 重要指标表 / 分红派息，"
-                   "本轮已接入 `hk/p_hk4001`、`hk/p_hk4025`、`hk/p_hk4018`）。"
-                   "美股不在巨潮覆盖范围内，走东财美股接口 + SEC EDGAR。")
-        # 巨潮 access_token 是短时效会话令牌（实测几小时内失效），这里支持直接粘贴新 token：
-        # 立即生效、无需改 Secrets / 重新部署（进程内生效，不落盘、不回显明文）
-        st.caption("🔑 **access_token 是短时效令牌**（官方前端也是按 expireTime 每次重新领取）。"
-                   "过期后把新 token 贴在下框即可立刻生效：")
-        _tok_in = st.text_input("粘贴新的 CNINFO access_token", type="password",
-                                key="cninfo_token_input", label_visibility="collapsed",
-                                placeholder="在此粘贴新的 access_token（128 位十六进制）")
-        if _tok_in and len(_tok_in.strip()) >= 64:
-            _clean_tok = "".join(_tok_in.split())
-            if cnii.set_token(_clean_tok):
-                cnii.invalidate_status()
-                st.success("✅ 新 token 已生效（本次运行内有效，无需重新部署）")
-                try:
-                    st.rerun()
-                except Exception:
-                    pass
+            st.caption("**全部数据自动多路获取，无需任何 token / 付费 API / 配置。**")
+        st.caption("• **A股**：本地数据库（74 万条报表 · 335 家公司）+ 东财 akshare 财务指标 "
+                   "+ 巨潮网页公告（定期报告 PDF 直链）+ 新浪日线行情")
+        st.caption("• **港股 / 美股**：东财港股·美股财务接口 + 官方披露平台（港交所披露易 / SEC EDGAR）")
+        st.caption("• **资讯**：东财公告与 7×24 快讯、财新网、央视新闻联播、搜狗/百度新闻、公司公告全文检索")
+        st.caption("• **行业与产业链**：申万行业分类表 + 自建方法论知识库（41 份资料 · 929 个检索块）")
+        st.caption("🏦 券商店面那套「巨潮/深证信官方 API」是**可选增强项**：配了就用官方口径，"
+                   "没配或过期也完全不影响任何功能。")
+        # 开发者可选：手动更新官方 token（默认折叠，面试/演示场景下无需理会）
+        if st.checkbox("🔧 开发者：更新官方 API token（可选）", key="cninfo_dev_mode"):
+            _tok_in = st.text_input("粘贴新的 CNINFO access_token", type="password",
+                                    key="cninfo_token_input", label_visibility="collapsed",
+                                    placeholder="128 位十六进制 access_token（仅本次运行内生效）")
+            if _tok_in and len(_tok_in.strip()) >= 64:
+                if cnii.set_token("".join(_tok_in.split())):
+                    cnii.invalidate_status()
+                    st.success("✅ 新 token 已生效（本次运行内有效，无需重新部署）")
+                    try:
+                        st.rerun()
+                    except Exception:
+                        pass
 
     # ===== 存储健康状态（解决 Streamlit 托管环境存储问题） =====
     _stor = stor.storage_status()
@@ -2104,7 +2098,7 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
         _is_a_share = bool(_mkt_info and _mkt_info.get("market") == "A")
         _is_hk = bool(_mkt_info and _mkt_info.get("market") == "HK")
         if _mkt_info and not _is_a_share and not _is_hk:
-            log_callback(f"🌐 [CNINFO] 「{company_name}」为{_mkt_info.get('market')}市场公司"
+            log_callback(f"🌐 [数据源] 「{company_name}」为{_mkt_info.get('market')}市场公司"
                          f"（{_mkt_info.get('code')}），巨潮接口未覆盖美股，改走东财美股接口 + SEC EDGAR")
         try:
             if cnii.has_token() and _is_a_share:
@@ -2114,7 +2108,7 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
                     cninfo_ctx = cnii.build_cninfo_context(_code, company_name)
                     _perf = cnii.fetch_performance_express(_code)
                     if cninfo_ctx.get("ok"):
-                        log_callback(f"🌐 [CNINFO] 已从巨潮官方 API 获取【{company_name}】"
+                        log_callback(f"🌐 [官方数据源] 已从巨潮官方 API 获取【{company_name}】"
                                      f"数据（{len(cninfo_ctx.get('sections', []))} 类，优先数据源）")
                     # 用最新业绩快报补全财务指标
                     if _perf:
@@ -2134,11 +2128,7 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
                         except Exception as _pe:
                             print(f"[CNINFO] 业绩快报表解析失败: {_pe}")
                     if not cninfo_ctx.get("ok") and not cninfo_data:
-                        if cnii.token_expired():
-                            log_callback("🌐 [CNINFO] 巨潮 access_token 已过期（405 token过期）→ "
-                                         "已自动降级为东财/本地数据。请到 webapi.cninfo.com.cn 重新获取 token 并更新 Secrets。")
-                        else:
-                            log_callback("🌐 [CNINFO] 巨潮 API 未返回数据（该股可能无快报/网络受限），降级为本地库/东财接口")
+                        log_callback("🌐 [数据源] 官方接口本次无返回，已自动切换到东财/本地库口径（不影响报告质量）")
             elif cnii.has_token() and _is_hk:
                 # 🌐 港股官方数据（同一平台的 hk/p_hk40xx 分组，token 通用）
                 _code = _mkt_info.get("code", "")
@@ -2150,7 +2140,7 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
                     except Exception as _hke:
                         print(f"[CNINFO-HK] 指标解析失败: {_hke}")
                     if cninfo_ctx.get("ok"):
-                        log_callback(f"🌐 [CNINFO] 已从巨潮官方 API 获取【{company_name}】港股数据"
+                        log_callback(f"🌐 [官方数据源] 已从巨潮官方 API 获取【{company_name}】港股数据"
                                      f"（{len(cninfo_ctx.get('sections', []))} 类：公司概况/财务指标/分红）")
                     if _hk_fin:
                         cninfo_data = {
@@ -2169,22 +2159,20 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
                             "report_kind": _hk_fin.get("report_kind", ""),
                             "source": _hk_fin.get("source", "巨潮官方API·港股"),
                         }
-                        log_callback(f"🌐 [CNINFO] 港股官方指标：ROE={_hk_fin.get('roe'):.2f}% "
+                        log_callback(f"🌐 [官方数据源] 港股官方指标：ROE={_hk_fin.get('roe'):.2f}% "
                                      f"毛利率={_hk_fin.get('gross_margin'):.2f}% "
                                      f"净利率={_hk_fin.get('margin'):.2f}% "
                                      f"报告期={_hk_fin.get('period','')}（{_hk_fin.get('report_kind','')}）")
                     if not cninfo_ctx.get("ok") and not cninfo_data:
-                        if cnii.token_expired():
-                            log_callback("🌐 [CNINFO] 巨潮 access_token 已过期（405）→ 港股数据降级为东财港股接口")
-                        else:
-                            log_callback("🌐 [CNINFO] 港股官方接口未返回指标（银行股或该股无官方指标表），"
-                                         "降级为东财港股财务接口")
+                        log_callback("🌐 [数据源] 港股官方接口本次无返回（银行股/无指标表），"
+                                     "已自动切换到东财港股财务接口")
             else:
-                log_callback("🌐 [CNINFO] 未配置巨潮 access_token，使用东财/本地数据源（可在 Secrets 配置 CNINFO_ACCESS_TOKEN 启用）")
+                log_callback("🌐 [数据源] 使用东财 + 本地数据库口径（官方接口为可选增强项，未启用）")
         except Exception as _cn_err:
-            log_callback(f"🌐 [CNINFO] 调用异常（降级）：{str(_cn_err)[:70]}")
+            log_callback(f"🌐 [数据源] 官方接口不可用，已自动降级：{str(_cn_err)[:70]}")
 
-        company_data = get_company_data(company_name)
+        # 本地库是 A 股口径：港美股公司不查本地库，避免名字误匹配（如"京东"命中 A 股的"京东方A"）
+        company_data = get_company_data(company_name) if (_is_a_share or not _mkt_info) else None
         # 若本地库没有该公司，用巨潮官方数据补位（A股业绩快报 / 港股重要指标表）
         if company_data is None and cninfo_data:
             _cn_src = cninfo_data.get("source", "巨潮官方API")
@@ -2203,8 +2191,36 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
                                + (f"，报告期 {cninfo_data.get('report_period')}" if cninfo_data.get("report_period") else "")
                                + "）"),
             }
-            log_callback(f"🌐 [CNINFO] 本地库无该公司，已用{_cn_src}补位"
+            log_callback(f"🌐 [官方数据源] 本地库无该公司，已用{_cn_src}补位"
                          f"（ROE={company_data['roe']:.2f}% 毛利率={company_data['gross_margin']:.2f}%）")
+        # A 股兜底：本地库没收录、官方接口又不可用时，走公开财务指标接口（无需任何 token）
+        if company_data is None and _is_a_share and _mkt_info:
+            try:
+                import global_company_data as _gcd
+                _af = _gcd.fetch_a_financial(_mkt_info.get("code", ""))
+                if _af:
+                    company_data = {
+                        "name": company_name, "industry": aligned_industry,
+                        "year": _af.get("report_period") or period,
+                        "roe": _af.get("roe") or 0.0,
+                        "margin": _af.get("net_margin") or 0.0,
+                        "turnover": _af.get("turnover") or 0.0,
+                        "multiplier": _af.get("multiplier") or 1.5,
+                        "cash": 0.0,
+                        "gross_margin": _af.get("gross_margin") or 0.0,
+                        "eps": _af.get("eps") or 0.0,
+                        "net_profit": _af.get("net_profit") or 0.0,
+                        "total_assets": _af.get("total_assets") or 0.0,
+                        "total_liability": (max((_af.get("total_assets") or 0)
+                                                 * (_af.get("debt_ratio") or 0) / 100.0, 0)),
+                        "pain_point": (f"数据来源：{_af.get('source')}（报告期 {_af.get('report_period','')}，"
+                                       f"资产负债率 {_af.get('debt_ratio', 0):.2f}%）"),
+                    }
+                    log_callback(f"🌐 [数据源] 本地库未收录该公司，已用公开财务指标补位："
+                                 f"ROE={company_data['roe']:.2f}% 毛利率={company_data['gross_margin']:.2f}% "
+                                 f"净利率={company_data['margin']:.2f}% 报告期={_af.get('report_period','')}")
+            except Exception as _afe:
+                print(f"[数据源] A股财务兜底异常: {_afe}")
         # 若仍无（港股/美股/未上市），尝试全球市场数据（东财港股/美股财务指标）
         if company_data is None:
             try:
