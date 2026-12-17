@@ -130,8 +130,21 @@ def has_token():
 
 
 def set_token(token):
-    if token:
-        os.environ["CNINFO_ACCESS_TOKEN"] = str(token).strip()
+    """在进程内设置 access_token（优先级最高，会覆盖 Secrets / 本地配置）。
+    返回 True 表示已写入。巨潮 token 是短时效令牌，前端用它实现"过期即贴新的"。"""
+    if not token:
+        return False
+    tok = "".join(str(token).split())
+    if len(tok) < 32:
+        return False
+    os.environ["CNINFO_ACCESS_TOKEN"] = tok
+    return True
+
+
+def invalidate_status():
+    """清掉 config_status 的缓存，让界面立刻按新 token 重新体检。"""
+    _STATUS.update({"checked": False, "token_expired": False, "free_ok": [],
+                    "vip_blocked": [], "note": ""})
 
 
 # ---------------------------------------------------------------- 调用
