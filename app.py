@@ -2171,6 +2171,23 @@ def run_research_flow(user_input, log_callback, status_callback, company_name=""
         except Exception as _cn_err:
             log_callback(f"🌐 [数据源] 官方接口不可用，已自动降级：{str(_cn_err)[:70]}")
 
+        # 官方接口拿不到时，用公开免费源补齐同类资料（公司概况 / 主营构成 / 分红）——无需任何 token
+        if not cninfo_ctx.get("ok") and _mkt_info:
+            try:
+                import global_company_data as _gcd_free
+                _fb_text = ""
+                if _is_a_share:
+                    _fb_text = _gcd_free.build_a_reference_text(_mkt_info.get("code", ""), company_name)
+                elif _is_hk:
+                    _fb_text = _gcd_free.build_hk_reference_text(_mkt_info.get("code", ""), company_name)
+                if _fb_text:
+                    cninfo_ctx = {"text": _fb_text, "sections": ["public_reference"], "ok": True}
+                    _fb_n = _fb_text.count("\n• ") + _fb_text.count("【")
+                    log_callback(f"🌐 [数据源] 已用公开免费源补齐【{company_name}】的公司概况/主营构成/分红"
+                                 f"（{len(_fb_text)} 字）")
+            except Exception as _fbe:
+                print(f"[数据源] 公开替代源补齐异常: {_fbe}")
+
         # 本地库是 A 股口径：港美股公司不查本地库，避免名字误匹配（如"京东"命中 A 股的"京东方A"）
         company_data = get_company_data(company_name) if (_is_a_share or not _mkt_info) else None
         # 若本地库没有该公司，用巨潮官方数据补位（A股业绩快报 / 港股重要指标表）
