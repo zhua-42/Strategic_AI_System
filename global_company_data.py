@@ -49,7 +49,36 @@ KNOWN_CODES = {
     "拼多多": ("US", "PDD"), "网易": ("US", "NTES"), "哔哩哔哩": ("US", "BILI"),
     "腾讯音乐": ("US", "TME"), "中通快递": ("US", "ZTO"), "理想汽车": ("US", "LI"),
     "小鹏汽车": ("US", "XPEV"), "蔚来": ("US", "NIO"), "新东方": ("US", "EDU"),
+    # 美股知名公司（中英文/代码均可查，避免在线查询被墙时卡住）
+    "苹果": ("US", "AAPL"), "苹果公司": ("US", "AAPL"), "APPLE": ("US", "AAPL"), "AAPL": ("US", "AAPL"),
+    "微软": ("US", "MSFT"), "微软公司": ("US", "MSFT"), "MICROSOFT": ("US", "MSFT"), "MSFT": ("US", "MSFT"),
+    "英伟达": ("US", "NVDA"), "英伟达公司": ("US", "NVDA"), "NVIDIA": ("US", "NVDA"), "NVDA": ("US", "NVDA"),
+    "特斯拉": ("US", "TSLA"), "TESLA": ("US", "TSLA"), "TSLA": ("US", "TSLA"),
+    "亚马逊": ("US", "AMZN"), "AMAZON": ("US", "AMZN"), "AMZN": ("US", "AMZN"),
+    "谷歌": ("US", "GOOGL"), "ALPHABET": ("US", "GOOGL"), "GOOGLE": ("US", "GOOGL"), "GOOGL": ("US", "GOOGL"),
+    "脸书": ("US", "META"), "META": ("US", "META"), "FACEBOOK": ("US", "META"),
+    "台积电": ("US", "TSM"), "TSM": ("US", "TSM"),
+    "英特尔": ("US", "INTC"), "INTC": ("US", "INTC"),
+    "超威半导体": ("US", "AMD"), "AMD": ("US", "AMD"),
+    "高通": ("US", "QCOM"), "QCOM": ("US", "QCOM"),
+    "博通": ("US", "AVGO"), "AVGO": ("US", "AVGO"),
+    "奈飞": ("US", "NFLX"), "网飞": ("US", "NFLX"), "NETFLIX": ("US", "NFLX"), "NFLX": ("US", "NFLX"),
+    "可口可乐": ("US", "KO"), "KO": ("US", "KO"),
+    "麦当劳": ("US", "MCD"), "MCD": ("US", "MCD"),
+    "星巴克": ("US", "SBUX"), "SBUX": ("US", "SBUX"),
+    "波音": ("US", "BA"), "BA": ("US", "BA"),
+    "摩根大通": ("US", "JPM"), "JPMORGAN": ("US", "JPM"), "JPM": ("US", "JPM"),
+    "伯克希尔": ("US", "BRK.B"), "BERKSHIRE": ("US", "BRK.B"),
+    "沃尔玛": ("US", "WMT"), "WMT": ("US", "WMT"),
+    "迪士尼": ("US", "DIS"), "DIS": ("US", "DIS"),
+    "甲骨文": ("US", "ORCL"), "ORCL": ("US", "ORCL"),
+    "思科": ("US", "CSCO"), "CSCO": ("US", "CSCO"),
+    "IBM": ("US", "IBM"),
 }
+
+# 在线名单查询的一次性保护（东财全市场快照在受限网络下可能长时间挂起）
+_SNAPSHOT = {"done": False, "df": None}
+_LOOKUP_GUARD = {"depth": 0}
 
 # 港股财务指标字段映射（akshare stock_financial_hk_analysis_indicator_em）
 HK_FIELD_MAP = {
@@ -118,16 +147,53 @@ def _parse_code_with_market(raw):
     return "US", s
 
 
+def _hk_famous_snapshot(timeout=6):
+    """
+    东财港股知名公司名单（**带超时的一次性查询**）。
+    受限网络下该接口可能长时间无响应，用线程 + 超时兜底，且整进程只试一次。
+    """
+    if _SNAPSHOT["done"]:
+        return _SNAPSHOT["df"]
+    _SNAPSHOT["done"] = True
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _load():
+            import akshare as ak
+            return ak.stock_hk_famous_spot_em()
+
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            df = ex.submit(_load).result(timeout=timeout)
+        _SNAPSHOT["df"] = df
+    except Exception as e:
+        _log(f"港股名单在线查询跳过（{type(e).__name__}: {str(e)[:40]}）")
+        _SNAPSHOT["df"] = None
+    return _SNAPSHOT["df"]
+
+
 def lookup_code_any(name):
     """
     查询公司代码，优先级：
       1) 申万映射表精确匹配（**覆盖 A股+港股+美股**，代码带市场后缀最准确）
-      2) A 股本地库精确匹配
-      3) 港美股已知映射（严格精确）
-      4) 港美股在线名单
+      2) 港美股已知映射（严格精确，含常见美股中英文名）
+      3) A 股本地库精确匹配
+      4) 港美股在线名单（带超时，一次性）
       5) A 股模糊匹配（最后兜底）
     返回 {"market": "A"/"HK"/"US", "code": "...", "name": "..."} 或 None
+
+    注意：内部加**重入保护**——步骤 5 会回调 report_downloader，而后者又会调用本函数，
+    没有保护时会无限递归（表现为页面卡死）。
     """
+    if _LOOKUP_GUARD["depth"] > 0:
+        return None
+    _LOOKUP_GUARD["depth"] += 1
+    try:
+        return _lookup_code_any_inner(name)
+    finally:
+        _LOOKUP_GUARD["depth"] -= 1
+
+
+def _lookup_code_any_inner(name):
     text = str(name or "").strip()
     if not text:
         return None
@@ -161,9 +227,10 @@ def lookup_code_any(name):
     except Exception:
         pass
 
-    # 2) 港美股已知映射（严格精确）
+    # 2) 港美股已知映射（严格精确；英文名大小写不敏感）
+    up = text.upper()
     for key, (mkt, code) in KNOWN_CODES.items():
-        if text == key:
+        if text == key or up == key.upper():
             return {"market": mkt, "code": code, "name": key}
     for key, (mkt, code) in KNOWN_CODES.items():
         if text in (key + "集团", key + "控股", key + "股份", key + "有限公司"):
@@ -184,10 +251,9 @@ def lookup_code_any(name):
     except Exception:
         pass
 
-    # 4) 港美股在线名单
+    # 4) 港美股在线名单（带超时；失败则自动跳过，不再重复尝试）
     try:
-        import akshare as ak
-        df = ak.stock_hk_famous_spot_em()
+        df = _hk_famous_snapshot()
         if df is not None and "名称" in df.columns and "代码" in df.columns:
             hit = df[df["名称"].astype(str).str.strip() == text]
             if not hit.empty:
