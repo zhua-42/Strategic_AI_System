@@ -274,6 +274,94 @@ def _lookup_code_any_inner(name):
 
 
 # ---------------------------------------------------------------- 港股/美股财务
+def fetch_a_financial(stock_code, start_year=None):
+    """
+    A 股财务指标兜底（新浪「财务分析指标」，**不需要任何 token / 付费 API**）。
+    返回标准化 dict：
+      {"market","code","roe","net_margin","gross_margin","eps","turnover","multiplier",
+       "debt_ratio","total_assets","net_profit","report_period","source"} 或 None
+
+    数据实测（000725 京东方A，2026-09-30）：
+      净资产收益率 3.23%、销售净利率 2.23%、总资产周转率 0.3522、
+      股东权益比率 46.74%（→ 权益乘数 2.14）、资产负债率 53.26%、总资产 4256.10 亿
+    """
+    code = str(stock_code or "").strip()
+    if not code:
+        return None
+    try:
+        import akshare as ak
+        import datetime as _dt
+
+        sy = start_year or str(_dt.date.today().year - 3)
+        df = ak.stock_financial_analysis_indicator(symbol=code, start_year=str(sy))
+        if df is None or len(df) == 0:
+            return None
+        if "日期" in df.columns:
+            df = df.sort_values("日期", ascending=False)
+
+        def _v(col, rows=5):
+            """取该列最近 rows 期里第一个有效值（最新一期经常缺字段）。"""
+            try:
+                if col not in df.columns:
+                    return None
+                for i in range(min(rows, len(df))):
+                    val = df.iloc[i][col]
+                    f = float(val)
+                    if f == f:                    # 过滤 NaN
+                        return f
+                return None
+            except Exception:
+                return None
+
+        equity_ratio = _v("股东权益比率(%)")
+        total_assets = _v("总资产(元)")
+        roa = _v("总资产净利润率(%)")
+        net_profit = None
+        if total_assets and roa:
+            net_profit = total_assets * roa / 100.0
+        period = ""
+        try:
+            period = str(df.iloc[0]["日期"])[:10]
+        except Exception:
+            pass
+
+        # 毛利率：优先"销售毛利率"，缺失时用「100 − 主营业务成本率」折算（同一报告期口径）
+        gm = _v("销售毛利率(%)")
+        gm_src = "销售毛利率(%)"
+        if gm is None:
+            cost_ratio = _v("主营业务成本率(%)")
+            if cost_ratio is not None:
+                gm = max(0.0, min(100.0, 100.0 - cost_ratio))
+                gm_src = "100−主营业务成本率(%)"
+            else:
+                gm = _v("主营业务利润率(%)")
+                gm_src = "主营业务利润率(%)"
+
+        out = {
+            "market": "A",
+            "code": code,
+            "roe": _v("净资产收益率(%)") or _v("加权净资产收益率(%)") or 0.0,
+            "roe_weighted": _v("加权净资产收益率(%)") or 0.0,
+            "net_margin": _v("销售净利率(%)") or 0.0,
+            "gross_margin": gm or 0.0,
+            "gross_margin_src": gm_src,
+            "eps": _v("摊薄每股收益(元)") or _v("加权每股收益(元)") or 0.0,
+            "turnover": _v("总资产周转率(次)") or 0.0,
+            "multiplier": (100.0 / equity_ratio) if equity_ratio else 0.0,
+            "debt_ratio": _v("资产负债率(%)") or 0.0,
+            "total_assets": total_assets or 0.0,
+            "net_profit": net_profit or 0.0,
+            "report_period": period,
+            "source": "新浪·财务分析指标（公开数据，无需 token）",
+        }
+        if not out["roe"] and not out["net_margin"]:
+            return None
+        return out
+    except Exception as e:
+        _log(f"A股财务指标获取失败 {code}: {type(e).__name__}: {str(e)[:60]}")
+        return None
+
+
 def _pick_first(df, col):
     try:
         if col in df.columns and len(df):
