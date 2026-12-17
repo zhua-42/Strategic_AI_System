@@ -139,6 +139,26 @@ def _fetch_em_announcements(stock_code, page_size=50):
         return []
 
 
+def _fetch_em_periodic(stock_code, page_size=30):
+    """
+    东方财富公告"财务报告"分类（f_node=1）：只返回定期报告/业绩预告等，
+    比通用公告列表更容易直接命中年度/季度报告。
+    """
+    try:
+        url = "https://np-anotice-stock.eastmoney.com/api/security/ann"
+        params = {"sr": "-1", "page_size": str(page_size), "page_index": "1",
+                  "ann_type": "A", "client_source": "web",
+                  "stock_list": stock_code, "f_node": "1"}
+        r = requests.get(url, params=params, headers=UA, timeout=20)
+        if r.status_code != 200:
+            return []
+        d = r.json()
+        return (d.get("data") or {}).get("list") or []
+    except Exception as e:
+        _log(f"东财财务报告分类失败 {stock_code}: {e}")
+        return []
+
+
 def _cninfo_org_map():
     """巨潮 code -> orgId 映射（缓存 24 小时）。"""
     import time
@@ -164,8 +184,13 @@ def _cninfo_org_map():
     return mp
 
 
-def _fetch_cninfo_announcements(stock_code, page_size=30):
-    """巨潮公告查询（含 adjunctUrl，可拼 PDF 直链）。"""
+def _fetch_cninfo_announcements(stock_code, page_size=30, category=""):
+    """
+    巨潮公告查询（含 adjunctUrl，可拼 PDF 直链）。
+    category 支持定期报告分类码（实测命中率最高）：
+      category_ndbg_szsh（年度报告）/ category_bndbg_szsh（半年度报告）/
+      category_yjdbg_szsh（一季度报告）/ category_sjdbg_szsh（三季度报告）
+    """
     try:
         org = _cninfo_org_map().get(stock_code, "")
         if not org:
@@ -174,7 +199,7 @@ def _fetch_cninfo_announcements(stock_code, page_size=30):
         data = {
             "pageNum": 1, "pageSize": page_size, "column": "szse", "tabName": "fulltext",
             "plate": "", "stock": f"{stock_code},{org}", "searchkey": "", "secid": "",
-            "category": "", "trade": "", "seDate": "", "sortName": "",
+            "category": category, "trade": "", "seDate": "", "sortName": "",
             "sortType": "", "isHLtitle": "true",
         }
         r = requests.post(url, data=data,
@@ -220,30 +245,43 @@ def _pick_periodic(ann_items, source="em"):
             if date.isdigit():
                 date = datetime.datetime.fromtimestamp(int(it.get("announcementTime")) / 1000).strftime("%Y-%m-%d")
         out.append({"title": title, "date": date, "url": url,
-                    "kind": "年报" if is_annual else "季报"})
+                    "kind": "年报" if is_annual else "季报",
+                    "src": "东财公告" if source == "em" else "巨潮网页公告"})
     # 按日期倒序
     out.sort(key=lambda x: x.get("date", ""), reverse=True)
     return out
 
 
 def _download_pdf(url, timeout=45):
-    """下载 PDF，返回 bytes 或 None。"""
-    try:
-        r = requests.get(url, headers=UA, timeout=timeout, allow_redirects=True)
-        if r.status_code != 200:
+    """下载 PDF，返回 bytes 或 None（巨潮静态站需带 Referer；失败重试一次）。"""
+    low = str(url).lower()
+    headers = dict(UA)
+    if "cninfo.com.cn" in low:
+        headers["Referer"] = "http://www.cninfo.com.cn/"
+    elif "eastmoney" in low or "dfcfw" in low:
+        headers["Referer"] = "https://data.eastmoney.com/"
+    for attempt in range(2):
+        try:
+            r = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+            if r.status_code != 200:
+                if attempt == 0:
+                    continue
+                return None
+            content = r.content
+            if content[:4] == b"%PDF":
+                return content
+            # 部分源返回 HTML 跳转页，尝试提取内嵌 PDF 链接
+            if b"<html" in content[:200].lower():
+                m = re.search(rb'(https?://[^\s"\']+\.pdf)', content[:8000], re.I)
+                if m:
+                    return _download_pdf(m.group(1).decode("utf-8", "ignore"), timeout=timeout)
             return None
-        content = r.content
-        if content[:4] == b"%PDF":
-            return content
-        # 部分源返回 HTML 跳转页，尝试提取内嵌 PDF 链接
-        if b"<html" in content[:200].lower():
-            m = re.search(rb'(https?://[^\s"\']+\.pdf)', content[:8000], re.I)
-            if m:
-                return _download_pdf(m.group(1).decode("utf-8", "ignore"), timeout=timeout)
-        return None
-    except Exception as e:
-        _log(f"PDF 下载失败 {url[:60]}: {e}")
-        return None
+        except Exception as e:
+            if attempt == 0:
+                continue
+            _log(f"PDF 下载失败 {url[:60]}: {e}")
+            return None
+    return None
 
 
 def download_company_reports(company_name, kinds=("年报", "季报"), max_files=2, save=True):
@@ -343,26 +381,44 @@ def download_company_reports(company_name, kinds=("年报", "季报"), max_files
     except Exception as e:
         _log(f"巨潮 API 获取报告失败: {e}")
 
-    # ---------- 2/3) 东财 + 巨潮网页（回退） ----------
+    # ---------- 2/3) 巨潮网页（定期报告分类，最稳） → 东财（补充候选） ----------
+    _CN_PERIODIC_CATS = ("category_ndbg_szsh;category_bndbg_szsh;"
+                         "category_yjdbg_szsh;category_sjdbg_szsh")
     if not picked:
-        candidates = []
-        em_list = _fetch_em_announcements(code)
-        candidates += [(it, "em") for it in em_list]
-        if not candidates or not _pick_periodic(em_list, "em"):
-            cn_list = _fetch_cninfo_announcements(code)
-            candidates += [(it, "cninfo") for it in cn_list]
-        for it, src in candidates:
-            picked += _pick_periodic([it], src)
-        if picked:
-            result["source"] = "东财/巨潮网页"
+        # 2a) 巨潮网页公告：按"定期报告"分类精准查询，直接给 PDF 直链
+        #     （实测 category_ndbg_szsh 能直接返回「2025年年度报告」这类链接）
+        for _cat in (_CN_PERIODIC_CATS, ""):
+            try:
+                _ann = _fetch_cninfo_announcements(code, page_size=40, category=_cat)
+            except Exception as _ce:
+                _log(f"巨潮网页公告获取失败（category={_cat[:22]}）: {str(_ce)[:50]}")
+                _ann = []
+            picked += _pick_periodic(_ann, "cninfo")
+            if picked:
+                break
+        # 2b) 东财"财务报告"分类（f_node=1）：pdf.dfcfw.com 直链常被反爬拦成 HTML，
+        #     因此只作补充候选；下载时会自动跳过失败项并换下一个来源。
+        if len(picked) < max_files:
+            try:
+                picked += _pick_periodic(_fetch_em_periodic(code, page_size=30), "em")
+            except Exception:
+                pass
+        # 2c) 东财全部公告（最后兜底）
+        if not picked:
+            try:
+                picked += _pick_periodic(_fetch_em_announcements(code), "em")
+            except Exception:
+                pass
+    if picked:
+        result["source"] = picked[0].get("src", "东财/巨潮网页")
 
-    # 按 kind 过滤 + 去重
+    # 按 kind 过滤 + 去重（同一份报告可能同时出现在东财与巨潮，按标题去重）
     seen = set()
     final = []
     for p in picked:
         if p["kind"] not in kinds:
             continue
-        key = p["title"][:30]
+        key = re.sub(r"^[^:：]{1,8}[:：]", "", p["title"])[:24]
         if key in seen:
             continue
         seen.add(key)
@@ -375,11 +431,14 @@ def download_company_reports(company_name, kinds=("年报", "季报"), max_files
 
     os.makedirs(SAVE_DIR, exist_ok=True)
     downloaded = []
-    for p in final[:max_files]:
+    for p in final:
+        if len(downloaded) >= max_files:
+            break
         if not p.get("url"):
             continue
         pdf = _download_pdf(p["url"])
         if not pdf:
+            _log(f"PDF 下载失败（跳过，换下一来源）：{p['title'][:32]} | {p.get('src','')}")
             continue
         safe_title = re.sub(r'[\\/:*?"<>|]', "_", p["title"])[:80]
         fname = f"{company_name}_{p['date']}_{safe_title}.pdf" if p.get("date") else f"{company_name}_{safe_title}.pdf"
@@ -497,6 +556,12 @@ def fetch_stock_quotes(company_name, days=60):
             attempts.append(("stock_zh_a_hist",
                              {"symbol": code, "period": "daily",
                               "start_date": _start, "end_date": _end, "adjust": "qfq"}, 100))
+            # 新浪日线兜底：东财接口偶发 RemoteDisconnected 时仍能出 K 线
+            _pfx = ("sh" if str(code).startswith(("6", "9"))
+                    else ("bj" if str(code).startswith(("4", "8")) else "sz"))
+            attempts.append(("stock_zh_a_daily",
+                             {"symbol": f"{_pfx}{code}", "start_date": _start,
+                              "end_date": _end, "adjust": "qfq"}, 1))
         elif market == "HK":
             attempts.append(("stock_hk_hist",
                              {"symbol": _code5, "period": "daily",
