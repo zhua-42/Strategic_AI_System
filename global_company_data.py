@@ -637,6 +637,164 @@ def format_company_markdown(data):
     return "\n".join(lines)
 
 
+# ================================================================
+# 公开免费替代源（不需要任何 token）——补齐"巨潮官方 API"那几类资料
+# ================================================================
+def _a_symbol_prefix(code):
+    """A股代码 → 东财/同花顺需要的带市场前缀写法（SH/SZ）。"""
+    c = str(code).strip()
+    return ("SH" if c.startswith(("6", "9")) else ("BJ" if c.startswith(("4", "8")) else "SZ")) + c
+
+
+def fetch_a_profile(code):
+    """A股公司概况（巨潮网页 F10 公开数据，akshare: stock_profile_cninfo）。"""
+    try:
+        import akshare as ak
+        df = ak.stock_profile_cninfo(symbol=str(code).strip())
+        if df is None or len(df) == 0:
+            return None
+        row = df.iloc[0].to_dict()
+        keep = ["公司名称", "英文名称", "曾用简称", "所属市场", "所属行业", "法人代表",
+                "注册资金", "成立日期", "上市日期", "官方网站", "电子邮箱", "入选指数"]
+        out = {k: str(row.get(k, "")).strip() for k in keep
+               if str(row.get(k, "")).strip() not in ("", "nan", "None")}
+        return out or None
+    except Exception as e:
+        _log(f"A股公司概况失败 {code}: {type(e).__name__} {str(e)[:50]}")
+        return None
+
+
+def fetch_a_main_business(code, limit=8):
+    """A股主营业务构成（东财 stock_zygc_em）：最新报告期按行业/产品分类的收入占比与毛利率。"""
+    try:
+        import akshare as ak
+        df = ak.stock_zygc_em(symbol=_a_symbol_prefix(code))
+        if df is None or len(df) == 0:
+            return []
+        latest = str(df["报告日期"].max())[:10] if "报告日期" in df.columns else ""
+        sub = df[df["报告日期"].astype(str).str[:10] == latest] if latest else df
+        sub = sub.sort_values("收入比例", ascending=False) if "收入比例" in sub.columns else sub
+        out = []
+        for _, r in sub.head(int(limit)).iterrows():
+            out.append({
+                "报告期": latest,
+                "分类": str(r.get("分类类型", "")),
+                "主营构成": str(r.get("主营构成", "")),
+                "营业收入": float(r.get("主营收入") or 0),
+                "收入占比(%)": round(float(r.get("收入比例") or 0) * 100, 2),
+                "毛利率(%)": round(float(r.get("毛利率") or 0) * 100, 2)
+                if str(r.get("毛利率", "")) not in ("nan", "None", "") else None,
+            })
+        return out
+    except Exception as e:
+        _log(f"A股主营构成失败 {code}: {type(e).__name__} {str(e)[:50]}")
+        return []
+
+
+def fetch_a_dividend(code, limit=6):
+    """A股分红送转（新浪 stock_history_dividend_detail）。"""
+    try:
+        import akshare as ak
+        df = ak.stock_history_dividend_detail(symbol=str(code).strip(), indicator="分红")
+        if df is None or len(df) == 0:
+            return []
+        out = []
+        for _, r in df.head(int(limit)).iterrows():
+            out.append({
+                "公告日期": str(r.get("公告日期"))[:10],
+                "送股": r.get("送股"), "转增": r.get("转增"),
+                "派息(元/10股)": r.get("派息"),
+                "进度": str(r.get("进度", "")),
+                "除权除息日": str(r.get("除权除息日"))[:10],
+                "股权登记日": str(r.get("股权登记日"))[:10],
+            })
+        return out
+    except Exception as e:
+        _log(f"A股分红失败 {code}: {type(e).__name__} {str(e)[:50]}")
+        return []
+
+
+def build_a_reference_text(code, name=""):
+    """把 A股 公开资料拼成可注入研报 prompt 的文本（替代巨潮官方 API 那几类）。"""
+    parts = []
+    prof = fetch_a_profile(code)
+    if prof:
+        parts.append("【公司概况（公开披露资料）】" +
+                     "；".join(f"{k}={v}" for k, v in prof.items()))
+    mb = fetch_a_main_business(code)
+    if mb:
+        parts.append(f"【主营业务构成（东财·最新报告期 {mb[0]['报告期']}）】")
+        for m in mb:
+            parts.append(f"  • [{m['分类']}] {m['主营构成']}：收入 {m['营业收入']/1e8:.2f} 亿元，"
+                         f"占比 {m['收入占比(%)']}%"
+                         + (f"，毛利率 {m['毛利率(%)']}%" if m.get("毛利率(%)") is not None else ""))
+    div = fetch_a_dividend(code)
+    if div:
+        parts.append("【分红送转（新浪，最近若干期）】")
+        for d in div:
+            parts.append(f"  • {d['公告日期']} 派息 {d['派息(元/10股)']} 元/10股"
+                         f"（送股 {d['送股']}、转增 {d['转增']}），进度 {d['进度']}，"
+                         f"除权除息日 {d['除权除息日']}")
+    return "\n".join(parts)
+
+
+def fetch_hk_profile(code):
+    """港股公司概况（东财 stock_hk_company_profile_em）——对应巨潮 hk/p_hk4001。"""
+    try:
+        import akshare as ak
+        df = ak.stock_hk_company_profile_em(symbol=str(code).zfill(5))
+        if df is None or len(df) == 0:
+            return None
+        row = df.iloc[0].to_dict()
+        keep = ["公司名称", "英文名称", "注册地", "公司成立日期", "所属行业", "董事长",
+                "公司秘书", "员工人数", "公司网址", "E-MAIL", "年结日", "联系电话"]
+        out = {k: str(row.get(k, "")).strip() for k in keep
+               if str(row.get(k, "")).strip() not in ("", "nan", "None")}
+        return out or None
+    except Exception as e:
+        _log(f"港股公司概况失败 {code}: {type(e).__name__} {str(e)[:50]}")
+        return None
+
+
+def fetch_hk_dividend(code, limit=6):
+    """港股分红派息（东财 stock_hk_dividend_payout_em）——对应巨潮 hk/p_hk4018。"""
+    try:
+        import akshare as ak
+        df = ak.stock_hk_dividend_payout_em(symbol=str(code).zfill(5))
+        if df is None or len(df) == 0:
+            return []
+        out = []
+        for _, r in df.head(int(limit)).iterrows():
+            out.append({
+                "最新公告日期": str(r.get("最新公告日期"))[:10],
+                "财政年度": str(r.get("财政年度", "")),
+                "分红方案": str(r.get("分红方案", "")),
+                "分配类型": str(r.get("分配类型", "")),
+                "除净日": str(r.get("除净日", ""))[:10],
+                "发放日": str(r.get("发放日", ""))[:10],
+            })
+        return out
+    except Exception as e:
+        _log(f"港股分红失败 {code}: {type(e).__name__} {str(e)[:50]}")
+        return []
+
+
+def build_hk_reference_text(code, name=""):
+    """把港股公开资料拼成可注入研报 prompt 的文本（替代巨潮 hk/* 那几类）。"""
+    parts = []
+    prof = fetch_hk_profile(code)
+    if prof:
+        parts.append(f"【港股公司概况（公开披露资料）】{name} " +
+                     "；".join(f"{k}={v}" for k, v in prof.items()))
+    div = fetch_hk_dividend(code)
+    if div:
+        parts.append("【港股分红派息（东财，最近若干期）】")
+        for d in div:
+            parts.append(f"  • {d['最新公告日期']} 财政年度 {d['财政年度']}：{d['分红方案']}"
+                         f"（{d['分配类型']}），除净日 {d['除净日']}，发放日 {d['发放日']}")
+    return "\n".join(parts)
+
+
 if __name__ == "__main__":
     print("=== 1. 代码查询 ===")
     for n in ["京东", "腾讯", "阿里巴巴", "贵州茅台", "比亚迪", "美团"]:
