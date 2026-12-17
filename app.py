@@ -1757,6 +1757,22 @@ with st.sidebar:
         st.caption("📚 覆盖范围：**A 股全市场**（沪/深/北交所）+ **港股**（公司概况 / 重要指标表 / 分红派息，"
                    "本轮已接入 `hk/p_hk4001`、`hk/p_hk4025`、`hk/p_hk4018`）。"
                    "美股不在巨潮覆盖范围内，走东财美股接口 + SEC EDGAR。")
+        # 巨潮 access_token 是短时效会话令牌（实测几小时内失效），这里支持直接粘贴新 token：
+        # 立即生效、无需改 Secrets / 重新部署（进程内生效，不落盘、不回显明文）
+        st.caption("🔑 **access_token 是短时效令牌**（官方前端也是按 expireTime 每次重新领取）。"
+                   "过期后把新 token 贴在下框即可立刻生效：")
+        _tok_in = st.text_input("粘贴新的 CNINFO access_token", type="password",
+                                key="cninfo_token_input", label_visibility="collapsed",
+                                placeholder="在此粘贴新的 access_token（128 位十六进制）")
+        if _tok_in and len(_tok_in.strip()) >= 64:
+            _clean_tok = "".join(_tok_in.split())
+            if cnii.set_token(_clean_tok):
+                cnii.invalidate_status()
+                st.success("✅ 新 token 已生效（本次运行内有效，无需重新部署）")
+                try:
+                    st.rerun()
+                except Exception:
+                    pass
 
     # ===== 存储健康状态（解决 Streamlit 托管环境存储问题） =====
     _stor = stor.storage_status()
