@@ -284,6 +284,161 @@ def _download_pdf(url, timeout=45):
     return None
 
 
+# SEC 要求 User-Agent 带联系方式，否则返回非 JSON（会解析失败）
+_SEC_HEADERS = {
+    "User-Agent": "StrategicAIResearch/1.0 (research prototype; contact: dev@example.com)",
+    "Accept": "application/json,text/plain,*/*",
+}
+
+
+def _download_doc(url, timeout=60):
+    """下载非 PDF 文档（SEC 的 10-K/20-F 是 .htm），返回 bytes 或 None。"""
+    headers = dict(UA)
+    headers.update(_SEC_HEADERS)
+    for attempt in range(2):
+        try:
+            r = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+            if r.status_code == 200 and len(r.content) > 2000:
+                return r.content
+            if attempt == 0:
+                continue
+            return None
+        except Exception as e:
+            if attempt == 0:
+                continue
+            _log(f"文档下载失败 {url[:70]}: {type(e).__name__} {str(e)[:60]}")
+            return None
+    return None
+
+
+def _hkex_stock_id(code5):
+    """港交所披露易：股票代码 → 内部 stockId（prefix.do，无需 token）。"""
+    try:
+        r = requests.get("https://www1.hkexnews.hk/search/prefix.do",
+                         params={"callback": "cb", "lang": "ZH", "type": "A",
+                                 "name": str(code5).zfill(5), "market": "SEHK"},
+                         headers=UA, timeout=25)
+        txt = r.text
+        if "stockInfo" not in txt:
+            return None
+        j = json.loads(txt[txt.index("{"):txt.rindex("}") + 1])
+        info = (j.get("stockInfo") or [])
+        # 优先代码完全一致的那一条
+        for it in info:
+            if str(it.get("code", "")).zfill(5) == str(code5).zfill(5):
+                return it.get("stockId")
+        return info[0].get("stockId") if info else None
+    except Exception as e:
+        _log(f"HKEX stockId 查询失败 {code5}: {type(e).__name__} {str(e)[:50]}")
+        return None
+
+
+def _hkex_periodic_reports(code5, kinds=("年报", "季报"), limit=3):
+    """
+    港交所披露易（HKEXnews）定期报告（年报/中期报告/季报）PDF 直链。
+    分类：t1code=40000（财务报表/ESG资料），t2code=40100（年报）/40200（中报）/40300（季报）
+    实测（00700 腾讯）：返回「2025 年報 → /listedco/listconews/sehk/2026/0409/2026040901232_c.pdf」
+    """
+    sid = _hkex_stock_id(code5)
+    if not sid:
+        return []
+    want_codes = []
+    if "年报" in kinds:
+        want_codes.append("40100")
+    if "季报" in kinds:
+        want_codes += ["40200", "40300"]
+    out = []
+    for t2 in (want_codes or ["40100"]):
+        try:
+            r = requests.get("https://www1.hkexnews.hk/search/titleSearchServlet.do",
+                             params={"sortDir": "0", "sortByOptions": "DateTime",
+                                     "category": "0", "market": "SEHK", "stockId": sid,
+                                     "documentType": "-1", "fromDate": "20150101",
+                                     "toDate": "20991231", "title": "", "searchType": "1",
+                                     "t1code": "40000", "t2Gcode": "-2", "t2code": t2,
+                                     "rowRange": "40", "lang": "ZH"},
+                             headers=UA, timeout=30)
+            j = r.json()
+            rows = j.get("result")
+            if isinstance(rows, str):
+                rows = json.loads(rows)
+            for row in (rows or []):
+                link = str(row.get("FILE_LINK") or "").strip()
+                title = str(row.get("TITLE") or "").strip()
+                if not link:
+                    continue
+                url = link if link.startswith("http") else "https://www1.hkexnews.hk" + link
+                date = str(row.get("DATE_TIME") or "")[:10]
+                kind = "年报" if t2 == "40100" else "季报"
+                out.append({"title": title or f"{code5} 定期报告", "date": date, "url": url,
+                            "kind": kind, "src": "港交所披露易(HKEXnews)"})
+                if len(out) >= limit:
+                    break
+        except Exception as e:
+            _log(f"HKEX 定期报告查询失败 {code5}/{t2}: {type(e).__name__} {str(e)[:50]}")
+    return out
+
+
+def _edgar_cik(ticker):
+    """美股代码 → SEC CIK（company_tickers.json，官方公开）。"""
+    try:
+        r = requests.get("https://www.sec.gov/files/company_tickers.json",
+                         headers={**_SEC_HEADERS},
+                         timeout=30)
+        data = r.json()
+        t = str(ticker).upper().strip()
+        for item in data.values():
+            if str(item.get("ticker", "")).upper() == t:
+                return int(item["cik_str"])
+    except Exception as e:
+        _log(f"EDGAR CIK 查询失败 {ticker}: {type(e).__name__} {str(e)[:50]}")
+    return None
+
+
+def _edgar_periodic_reports(ticker, kinds=("年报", "季报"), limit=3):
+    """
+    SEC EDGAR 定期报告（10-K / 20-F / 10-Q / 6-K）主文档直链（无需 token，仅需 UA）。
+    注意：SEC 的原始文件多为 .htm，不是 PDF（下载时按 HTML 处理）。
+    """
+    cik = _edgar_cik(ticker)
+    if not cik:
+        return []
+    forms_want = []
+    if "年报" in kinds:
+        forms_want += ["10-K", "20-F", "40-F"]
+    if "季报" in kinds:
+        forms_want += ["10-Q", "6-K"]
+    try:
+        r = requests.get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json",
+                         headers={**_SEC_HEADERS},
+                         timeout=30)
+        j = r.json()
+        recent = j.get("filings", {}).get("recent", {})
+        forms = recent.get("form", [])
+        accs = recent.get("accessionNumber", [])
+        docs = recent.get("primaryDocument", [])
+        dates = recent.get("filingDate", [])
+        out = []
+        for i, f in enumerate(forms):
+            if f not in forms_want:
+                continue
+            acc = str(accs[i]).replace("-", "")
+            doc = str(docs[i])
+            if not doc:
+                continue
+            url = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{doc}"
+            out.append({"title": f"{j.get('name','')} {f}",
+                        "date": str(dates[i]), "url": url,
+                        "kind": "年报" if f in ("10-K", "20-F", "40-F") else "季报",
+                        "src": "SEC EDGAR"})
+            if len(out) >= limit:
+                break
+        return out
+    except Exception as e:
+        _log(f"EDGAR 定期报告查询失败 {ticker}: {type(e).__name__} {str(e)[:60]}")
+        return []
+
+
 def download_company_reports(company_name, kinds=("年报", "季报"), max_files=2, save=True):
     """
     下载某公司最新定期报告 PDF（支持 A 股 / 港股 / 美股）。
@@ -303,51 +458,77 @@ def download_company_reports(company_name, kinds=("年报", "季报"), max_files
     result["code"] = code
     result["market"] = market
 
-    # ============ 港股 / 美股：走官方披露平台 + 网络搜索 ============
+    # ============ 港股 / 美股：交易所官方接口 → 网络搜索 ============
     if market in ("HK", "US"):
         picked = []
-        # 1) 网络搜索年报 PDF（最通用）
+        # 1) 交易所官方公开接口（不需要任何 token）
+        #    港股：港交所披露易 HKEXnews 标题搜索（prefix.do 取 stockId → titleSearchServlet 取 PDF 直链）
+        #    美股：SEC EDGAR submissions JSON（CIK → 最新 10-K/20-F 主文档）
         try:
-            import global_company_data as _gcd
-            _ar = _gcd.search_annual_report(company_name)
-            for p in _ar.get("pdfs", [])[:max_files + 2]:
-                title = p.get("title", "")
-                kind = "年报" if ("年报" in title or "年度报告" in title or "annual" in title.lower()) else "季报"
-                if kind not in kinds:
-                    continue
-                picked.append({"title": title, "date": "", "url": p["url"],
-                               "kind": kind, "src": "网络搜索年报PDF"})
-            if picked:
-                _log(f"网络搜索到 {len(picked)} 份 {market} 定期报告 PDF")
+            if market == "HK":
+                for r in _hkex_periodic_reports(code, kinds=kinds, limit=max_files + 2):
+                    picked.append(r)
+                if picked:
+                    _log(f"港交所披露易返回 {len(picked)} 份定期报告 PDF 直链")
+            else:
+                for r in _edgar_periodic_reports(code, kinds=kinds, limit=max_files + 2):
+                    picked.append(r)
+                if picked:
+                    _log(f"SEC EDGAR 返回 {len(picked)} 份定期报告文件直链")
         except Exception as e:
-            _log(f"港美股年报搜索失败: {e}")
+            _log(f"交易所官方接口获取失败：{type(e).__name__}: {str(e)[:80]}")
 
-        # 下载
+        # 2) 网络搜索年报 PDF（官方接口没命中时兜底）
+        if not picked:
+            try:
+                import global_company_data as _gcd
+                _ar = _gcd.search_annual_report(company_name)
+                for p in _ar.get("pdfs", [])[:max_files + 2]:
+                    title = p.get("title", "")
+                    kind = "年报" if ("年报" in title or "年度报告" in title or "annual" in title.lower()) else "季报"
+                    if kind not in kinds:
+                        continue
+                    picked.append({"title": title, "date": "", "url": p["url"],
+                                   "kind": kind, "src": "网络搜索年报PDF"})
+                if picked:
+                    _log(f"网络搜索到 {len(picked)} 份 {market} 定期报告 PDF")
+            except Exception as e:
+                _log(f"港美股年报搜索失败: {e}")
+
+        # 下载（PDF 与 HTML 都支持：SEC 的 10-K/20-F 原始文件是 .htm）
         os.makedirs(SAVE_DIR, exist_ok=True)
         downloaded = []
-        for p in picked[:max_files]:
+        for p in picked:
+            if len(downloaded) >= max_files:
+                break
             if not p.get("url"):
                 continue
-            pdf = _download_pdf(p["url"])
-            if not pdf:
+            blob = _download_pdf(p["url"])
+            ext = ".pdf"
+            if not blob and p.get("url", "").lower().endswith((".htm", ".html")) or (
+                    blob is None and "sec.gov" in p.get("url", "")):
+                blob = _download_doc(p["url"])
+                ext = ".htm"
+            if not blob:
                 continue
             safe_title = re.sub(r'[\\/:*?"<>|]', "_", p["title"])[:80]
-            fname = f"{company_name}_{safe_title}.pdf"
+            fname = f"{company_name}_{safe_title}{ext}"
             path = os.path.join(SAVE_DIR, fname)
             try:
                 with open(path, "wb") as f:
-                    f.write(pdf)
+                    f.write(blob)
                 downloaded.append({"path": path, "title": p["title"], "date": p.get("date", ""),
-                                   "kind": p["kind"], "size": len(pdf), "source": p.get("src", "")})
-                _log(f"已下载 {fname} ({len(pdf)/1024:.0f} KB)")
+                                   "kind": p["kind"], "size": len(blob), "source": p.get("src", "")})
+                _log(f"已下载 {fname} ({len(blob)/1024:.0f} KB) 来源={p.get('src','')}")
             except Exception as e:
                 _log(f"保存失败 {fname}: {e}")
 
         result["files"] = downloaded
         result["ok"] = bool(downloaded)
-        result["source"] = "网络搜索年报PDF" if downloaded else ""
+        result["source"] = (downloaded[0].get("source", "") if downloaded else "")
         if downloaded:
-            result["note"] = f"成功下载 {len(downloaded)} 份报告（{market}，来源：网络搜索）"
+            result["note"] = (f"成功下载 {len(downloaded)} 份报告（{market}，"
+                              f"来源：{result['source'] or '交易所官方接口'}）")
         else:
             # 提供官方入口指引
             if market == "HK":
@@ -666,14 +847,28 @@ def download_and_index(company_name, kinds=("年报", "季报"), max_files=2):
     dl = download_company_reports(company_name, kinds=kinds, max_files=max_files)
     texts = []
     for f in dl.get("files", []):
+        path = f["path"]
         try:
-            import pdfplumber
-            with pdfplumber.open(f["path"]) as pdf:
-                for page in pdf.pages[:40]:
-                    t = page.extract_text() or ""
-                    if t:
-                        texts.append(t)
-            _log(f"解析 {os.path.basename(f['path'])} 完成")
+            if str(path).lower().endswith((".htm", ".html")):
+                # SEC 的 10-K / 20-F 是 HTML，直接抽文本（去掉标签/脚本/样式）
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    raw = fh.read(3_000_000)
+                raw = re.sub(r"(?is)<(script|style|head)[^>]*>.*?</\1>", " ", raw)
+                raw = re.sub(r"(?s)<[^>]+>", " ", raw)
+                raw = re.sub(r"&nbsp;?", " ", raw)
+                raw = re.sub(r"&amp;", "&", raw)
+                raw = re.sub(r"\s{2,}", " ", raw)
+                if raw.strip():
+                    texts.append(raw[:300_000])
+                _log(f"解析 {os.path.basename(path)}（HTML）完成，{len(raw)} 字符")
+            else:
+                import pdfplumber
+                with pdfplumber.open(path) as pdf:
+                    for page in pdf.pages[:40]:
+                        t = page.extract_text() or ""
+                        if t:
+                            texts.append(t)
+                _log(f"解析 {os.path.basename(path)} 完成")
         except Exception as e:
             _log(f"解析失败 {f.get('path')}: {e}")
     text = "\n".join(texts).strip()
