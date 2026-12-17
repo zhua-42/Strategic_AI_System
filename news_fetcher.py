@@ -409,15 +409,35 @@ def search_web_pages(keyword, limit=8):
 
 # ---------------------------------------------------------------- 代码查询
 def lookup_stock_code(company_name):
-    """公司名称 -> 股票代码（akshare 全市场名单，带缓存）。"""
+    """公司名称 -> A股股票代码（本地优先：申万表/本地库；再退化到在线名单）。"""
     if not company_name:
         return ""
+    # 1) 本地多市场解析（秒级、不依赖网络，申万表覆盖全部 A 股）
     try:
-        import akshare as ak
+        import global_company_data as _gcd
+        info = _gcd.lookup_code_any(company_name)
+        if info and info.get("market") == "A" and info.get("code"):
+            return str(info["code"]).zfill(6)
+    except Exception:
+        pass
+    try:
         now = time.time()
         if (_CODE_CACHE["df"] is None or now - _CODE_CACHE["ts"] > _CODE_CACHE_TTL):
-            _CODE_CACHE["df"] = ak.stock_info_a_code_name()
-            _CODE_CACHE["ts"] = now
+            # 受限网络下该接口可能长时间挂起，加超时避免整页卡死
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _load():
+                import akshare as ak
+                return ak.stock_info_a_code_name()
+
+            try:
+                with ThreadPoolExecutor(max_workers=1) as ex:
+                    _CODE_CACHE["df"] = ex.submit(_load).result(timeout=8)
+                _CODE_CACHE["ts"] = now
+            except Exception as e:
+                print(f"[news] A股代码名单在线查询跳过（{type(e).__name__}: {str(e)[:40]}）")
+                _CODE_CACHE["ts"] = now   # 避免每次请求都重试挂起
+                return ""
         df = _CODE_CACHE["df"]
         hit = df[df["name"].astype(str).str.contains(company_name.strip(), na=False)]
         if not hit.empty:
